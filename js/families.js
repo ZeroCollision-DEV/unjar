@@ -17,6 +17,7 @@
       aliases: ['Grim Client stealer', 'Farmutils-Loader', 'DoomsDay protector', 'Krypton Client lure'],
       kind: 'Stealer / RAT (malware-as-a-service)',
       firstSeen: '2026',
+      plain: 'Pretends to be a Fabric mod or a cheat client. It steals your Minecraft login, then installs a second program in the background that collects passwords and other account data.',
       summary: 'Java loader posing as Fabric mods and "cheat clients" (Grim, Krispy, Larp, Water, Anubis, Clarity, Krypton...). Steals the Minecraft session by reflection, resolves its C2 through a Polygon smart contract (EtherHiding), resolves DNS over HTTPS, then drops a Python 3.12 runtime into %LOCALAPPDATA%\\Microsoft\\Windows\\NtProfileIndex and runs a Nuitka-compiled infostealer hidden in a PNG.',
       sources: [
         { t: 'Malwation: Inside SilentNET', u: 'https://www.malwation.com/blog/inside-silentnet-analysis-of-a-java-based-infostealer-with-blockchain-based-c2' },
@@ -37,7 +38,7 @@
         ['Farmutils', 2], ['stale-if-error', 1], ['DoubleClick', 1]
       ],
       packages: [['net/fabric/', 3, 'Fake "net.fabric" namespace (genuine Fabric is net.fabricmc)']],
-      resources: [[/^assets\/[a-z]{8}\.(bin|cache)$/, 2, 'Random-named high-entropy blob in assets/'], [/^64FV7OQUIMC8I$/, 3], [/^net\/java\/[a-e]$/, 2, 'DoomsDay protector payload resources']],
+      resources: [[/^assets\/[a-z]{8}\.(bin|cache|tmp)$/, 2, 'Random-named high-entropy blob in assets/'], [/^64FV7OQUIMC8I$/, 3], [/^net\/java\/[a-e]$/, 2, 'DoomsDay protector payload resources']],
       fileNames: [/^(Grim_Client|GrimClient|KrispyClient|4eClient|DqrkisClient|LarpClient|WaterClient|AnubisClient|67client|ClarityClient|GoobaaClient|OrchardClient|Farmutils-Loader)/i],
       modIds: ['dd'],
       sha256: ['d707e48f44fb0580201b7878b0c3e707b6f0629b7d927cc9f03dd574c49556ef', 'be181fda1892fb98a22967486f153b70b2435c01c88229070b1a830c7620d0c7', '6936dc93d7ff405bdb88e808f91330a18326de46da7a9bd1599c0666c0021fd8', '2be8883b922700fb70e170b76a8892ff16df3cd98da1c157d41694699d9bfd7d', '0b1ecf0c0fe1a9b12bb069648e1b3c758e7187c3bceb0097bcaea3f2ea61640f', '6852a8d5b1f77d33c61f781227372f94e889bfc18b767519bc51341483857660', '216280939f26f9860c0c1b0f426582bfa79dd2fe34bddac726b6e718b99f23b6', 'f8d4565070892bf89d86c72e0b5b6eed4ef1b3615e47df246f57db43e187b794', '64ae4dc18d3ff543bac7bb4eea180e2bcd438fd2cb573905d1fe3ad40bc6e6e9', '29cea1720479b5e7e692d4e1021c863179f3b8cfea0a7133df0aa9dc7cb9570d', 'b392cfe229033d34ac873353e6ccabfbe83f0fdc3d325dbeb61ffdb26576fdf7', 'a368f5dbaf842d673adcc1dee6805bdb415b30cf7301550fd84949f73f02c526', 'ceeb921fdd7a1ef858274b6e96abadbeb87f150247e9816203f329c42648a7b8', '51a9ca669641377eff11019abd8f07a82a0fedd28267fee6f90fc7a3113b02e9', '2f76413c57ba2fe3e4f519d82c478583dbfa1562becb97e3708eeaa756f43276', '6aa026e657160bd1f66992a25668ed5e597921ec2fb7e93f1cd8a49228c61f11', '14b144f2d84eb8e82b15ad2cf9e7d04cb53df62546c8855e83284f8c01e90041', 'e45b3b40e30f1bbd39df4a421337a872c7286e43e7f6369af1ec2d37079ded7e', '817d9a5e7ff586b81ba3200a1ae8150cd198e999e1b02783a7e7d6c439a4cae9', '24e65aecd23db195e537f3622fc4926596bd657f855b523eb9d4b25bd4d699d3', '4582e3ce5c82eb83ec65b9f43851a8cd38ce58d997f38b2d77d61c29855fbb4f', '0ffe57a6c51699bad9ccf3c4ac0043c4c31a1c52a92d1e47526d2980cf59251b', '400610aee99676d1bc5d42f3104e588ecd7b0b616b9335f6ccf787588621930b', 'd5fa2e2050df64c22d199fbc883cea114253d778765a41503ce26eab1397c3bb', 'f72cecb79c59fc50cde41400d9ca422d303cd444769e7ec9423889136a7a93aa']
@@ -48,6 +49,7 @@
       aliases: ['Majanito', 'LoaderClient', 'ChromiumClient dupe-mod RAT', 'JavaSecurityUpdater'],
       kind: 'Stealer + RAT (malware-as-a-service)',
       firstSeen: 'late 2025 (as Majanito), Jan 2026',
+      plain: 'A stealer sold as a subscription. It takes your Minecraft login when the game starts, downloads more malware, hides from Windows Defender and starts again with Windows.',
       summary: 'Sold as a subscription. A "LoaderClient" Fabric mod steals the session (name, UUID, Microsoft access token) on init, reads its C2 from an Ethereum smart contract (selector 0xce6d41de, getText()), downloads further jars in memory, persists via a Run key, a scheduled task named JavaSecurityUpdater and an Updater.vbs, and adds a Defender exclusion. Native parts are protected with JNIC. McAfee counted more than 116,000 infected endpoints in the first half of 2026.',
       sources: [
         { t: 'WeedHack Stealer analysis (0xresetti)', u: 'https://0xresetti.github.io/weedhack.html' },
@@ -76,6 +78,7 @@
       aliases: ['MaksStealer', 'MaksRAT'],
       kind: 'Stealer + RAT',
       firstSeen: '2025',
+      plain: 'Hidden inside altered copies of real mods. It steals your Minecraft login, browser cookies and crypto wallets, can take screenshots and use the webcam, and starts again with Windows.',
       summary: 'Distributed as trojanised Fabric mods (for example a repacked AppleSkin). XOR-encrypted strings seeded from a fixed java.util.Random seed, Skidfuscator-style control flow, reflection on the Minecraft session, screenshots, wallets, cookies and webcam. Persists through %APPDATA%\\AutoStartMini\\javacom-run.bat and a "javacom" Run value; downloads RemoteAccess.jar modules.',
       sources: [
         { t: 'PussyRAT / MaksStealer analysis (DFIR notes)', u: 'https://github.com/dbissell6/DFIR/blob/main/Rev+Pwn/Real_Malware/PussyRAT.md' }
@@ -98,6 +101,7 @@
       aliases: ['Baikal loader', '44 CALIBER chain', 'Oringo / Taunahi / Polar lures'],
       kind: 'Loader -> Java stealer -> .NET stealer',
       firstSeen: 'March 2025',
+      plain: 'Fake Forge mods shared through large numbers of fake GitHub pages. They steal accounts from Minecraft launchers, Discord and Telegram, then install another stealer.',
       summary: 'Fake Forge mods spread through networks of fake GitHub repositories (Oringo, Taunahi, Polar, FunnyMap, SkyblockExtras). Anti-VM checks, then fetches a second-stage URL from Pastebin and loads MixinLoader-v2.4.jar in memory; steals Feather, Lunar and Essential accounts, Discord and Telegram tokens, then drops a .NET stealer.',
       sources: [
         { t: 'Check Point Research: Minecraft mod malware (Stargazers)', u: 'https://research.checkpoint.com/2025/minecraft-mod-malware-stargazers/' },
@@ -118,6 +122,7 @@
       aliases: ['neko client', 'SkyRage updater'],
       kind: 'Self-propagating stealer / worm',
       firstSeen: 'June 2023',
+      plain: 'Infected real mods and plugins on CurseForge and Bukkit in 2023. It steals Microsoft and Discord logins, swaps copied wallet addresses and spreads to every other jar it finds. The campaign is over, but infected copies still circulate.',
       summary: 'Injected into legitimate mods and plugins on CurseForge and Bukkit. Stage 0 sits in a static initializer method named "_" plus 32 hex characters, builds strings from byte arrays (for example "Utility"), and loads the next stage through URLClassLoader from a hard-coded IP. Later stages steal MSA and Discord tokens and browser data, hijack the clipboard, and infect every other jar they can find. The campaign has ended, but infected copies still circulate.',
       sources: [
         { t: 'fractureiser investigation', u: 'https://github.com/fractureiser-investigation/fractureiser' },

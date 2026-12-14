@@ -47,7 +47,7 @@
     { id: 'mc-session-reflect', sev: 'high', cat: 'credential', title: 'Looks up session/token members by name (reflection)',
       desc: 'Strings naming the session token getter or field (in intermediary, Yarn, Mojang or MCP names) next to reflection APIs. Stealers use this to stay compatible across mappings.',
       fp: 'Compatibility layers that reflect into Minecraft internals.',
-      scope: 'method', all: [S(SESSION_REFLECT), R('java/lang/Class.getMethod', 'java/lang/Class.getDeclaredMethod', 'java/lang/Class.getDeclaredField', 'java/lang/Class.getField', 'java/lang/invoke/MethodHandles$Lookup.*')] },
+      scope: 'method', all: [S(SESSION_REFLECT), R('java/lang/Class.getMethod', 'java/lang/Class.getMethods', 'java/lang/Class.getDeclaredMethods', 'java/lang/Class.getDeclaredFields', 'java/lang/Class.getDeclaredMethod', 'java/lang/Class.getDeclaredField', 'java/lang/Class.getField', 'java/lang/invoke/MethodHandles$Lookup.*')] },
     { id: 'mc-session-object', sev: 'low', cat: 'credential', title: 'Gets the Minecraft session object',
       desc: 'Fetches the Session/User object (username, UUID, token). Reading the username is common and harmless; the token getter is what matters.',
       fp: 'Mods that show or log the player name.', any: [R(...SESSION_GETTERS)] },
@@ -138,7 +138,7 @@
       desc: 'Starts external processes with Runtime.exec or ProcessBuilder. Minecraft itself opens links for mods, so a mod rarely needs this.',
       fp: 'Mods that open folders/links on Linux, or launch helper tools.',
       any: [R('java/lang/Runtime.exec', 'java/lang/ProcessBuilder.<init>', 'java/lang/ProcessBuilder.start', 'java/lang/ProcessBuilder.command')] },
-    { id: 'shell-strings', sev: 'critical', cat: 'exec', title: 'Shell / LOLBin command strings',
+    { id: 'shell-strings', sev: 'critical', cat: 'exec', title: 'Contains system commands malware often uses',
       desc: 'Contains command lines for PowerShell, cmd, mshta, rundll32, regsvr32, certutil, bitsadmin, wscript or curl/wget downloads.',
       fp: 'Rare.',
       any: [S(/powershell(\.exe)?(\s|$)/i, /-EncodedCommand/i, /\s-enc\s/i, /Invoke-WebRequest|Invoke-Expression|\biex\b|DownloadString|DownloadFile|Start-BitsTransfer/i, /cmd(\.exe)?\s+\/[ck]\s/i, /^cmd\.exe$/i, /mshta(\.exe)?/i, /rundll32(\.exe)?/i, /regsvr32(\.exe)?/i, /certutil(\.exe)?\s.*-urlcache/i, /bitsadmin/i, /wscript(\.exe)?|cscript(\.exe)?/i, /(curl|wget)\s+(-[a-zA-Z]+\s+)*https?:/i, /\/bin\/(ba)?sh\s+-c/i, /chmod \+x/i, /osascript/i)] },
@@ -313,19 +313,28 @@
     { id: 'main-class', sev: 'low', cat: 'mod', title: 'Runnable outside the game (Main-Class)',
       desc: 'The jar declares a Main-Class, so double-clicking it runs code directly. SilentNet samples run both as a Fabric mod and on double-click.',
       fp: 'Installers (Fabric installer, OptiFine) and library jars.', any: [X(ctx => ctx.manifest['Main-Class'] && ctx.meta.loader ? [{ value: 'Main-Class: ' + ctx.manifest['Main-Class'] }] : [])] },
+    { id: 'fake-loader-package', sev: 'high', cat: 'mod', title: 'Look-alike of the Fabric package',
+      desc: 'Classes sit in "net.fabric". The real Fabric package is "net.fabricmc"; the shorter name exists only to look right at a glance. SilentNet hides here.',
+      fp: 'Practically none.', any: [X(ctx => ctx.classNames.filter(n => n.startsWith('net/fabric/')).slice(0, 12).map(n => ({ value: n.replace(/\//g, '.'), locs: [{ cls: n }] })))] },
     { id: 'fake-loader-namespace', sev: 'high', cat: 'mod', title: 'Impersonates a loader or Minecraft package',
       desc: 'The jar ships its own classes inside namespaces that belong to Minecraft, Fabric, Forge or Java (net.minecraft, net.fabric, net.fabricmc, net.minecraftforge, java.*), or a look-alike such as "net.fabric".',
       fp: 'Some mods legitimately include net.fabricmc API modules (Fabric API itself).', any: [X(ctx => {
         const own = ctx.classNames;
         const out = [];
         const fake = own.filter(n => n.startsWith('net/fabric/') || n.startsWith('net/java/') || n.startsWith('java/') || n.startsWith('javax/') || n.startsWith('sun/'));
-        if (fake.length) out.push({ value: fake.length + ' class(es) such as ' + fake[0].replace(/\//g, '.') });
+        if (fake.length && !own.some(n => n.startsWith('net/fabric/'))) out.push({ value: fake.length + ' class(es) such as ' + fake[0].replace(/\//g, '.') });
         if (!ctx.meta.isMinecraftItself && !ctx.meta.isLoaderItself) {
           const mc = own.filter(n => n.startsWith('net/minecraft/') && !/\/mixin|\$\$|accessor/i.test(n));
           if (mc.length && !own.some(n => /^net\/minecraft\/(client\/)?main\/Main$/.test(n))) out.push({ value: mc.length + ' class(es) placed inside net.minecraft (e.g. ' + mc[0].replace(/\//g, '.') + ')' });
         }
         return out;
       })] },
+    { id: 'added-after-signing', sev: 'critical', cat: 'integrity', title: 'Code added to a signed jar',
+      desc: 'The original author signed this jar, and the signature lists every file that was in it. These classes are not on that list, so someone put them in afterwards. This is how malware is hidden inside a copy of a real mod.',
+      fp: 'A jar that was patched by hand and kept its old signature files.', any: [X(ctx => ctx.unsigned && ctx.unsigned.classes.length ? [{ value: ctx.unsigned.classes.length + ' class(es) missing from ' + ctx.unsigned.by + ', which lists ' + ctx.unsigned.covered + ' files' }, ...ctx.unsigned.classes.slice(0, 12).map(n => ({ value: n.replace(/\.class$/i, '').replace(/\//g, '.'), locs: [{ cls: n.replace(/\.class$/i, '') }] }))] : [])] },
+    { id: 'spelled-strings', sev: 'high', cat: 'obf', title: 'Text assembled one character at a time',
+      desc: 'Strings are built character by character from calculated numbers, so that searching the file for an address or a command finds nothing. No compiler or normal obfuscator used by mod authors writes code like this.',
+      fp: 'Rare.', any: [X(ctx => { const d = ctx.decrypted.filter(x => /^spelled out/.test(x.how || '') && x.value.length > 5); return d.length >= 4 ? d.slice(0, 15).map(x => ({ value: x.value, locs: [{ cls: x.cls, m: String(x.m || '').split('(')[0] }], decrypted: true, how: x.how })) : []; })] },
     { id: 'entrypoint-network', sev: 'medium', cat: 'mod', title: 'Network activity in a mod entrypoint',
       desc: 'Code reachable from the mod\'s initializer or static initializers opens network connections immediately when the game starts.',
       fp: 'Update checkers.', any: [X(ctx => ctx.entrypointNetwork.slice(0, 8).map(v => ({ value: v })))] },
@@ -335,7 +344,10 @@
     { id: 'mixin-sensitive', sev: 'low', cat: 'mod', title: 'Mixins into sensitive game classes',
       desc: 'Injects into the session, login, network connection or chat classes. Usually fine (most client mods touch these), but worth a look when other findings exist.',
       fp: 'Very common.', any: [X(ctx => ctx.mixinSensitive.slice(0, 10).map(v => ({ value: v })))] },
-    { id: 'credential-exfil-chain', sev: 'critical', cat: 'exfil', title: 'Steals credentials AND sends them out',
+    { id: 'trojanized-mod', sev: 'critical', cat: 'mod', title: 'Trojanised copy of a real mod',
+      desc: 'Code was hidden in this file (added after signing, placed in a look-alike loader package, or with its text spelled out in numbers), and that jar also starts programs, switches off certificate checks or reads your session. A real mod has no reason to do both.',
+      fp: 'Practically none.', combo: [['added-after-signing', 'spelled-strings', 'fake-loader-package'], ['process-exec', 'trust-all-tls', 'mc-session-token', 'mc-session-reflect', 'etherhiding', 'remote-classload', 'shell-strings']] },
+    { id: 'credential-exfil-chain', sev: 'critical', cat: 'exfil', title: 'Steals logins and sends them out',
       desc: 'Combines credential/token access with an exfiltration channel. This is the core behaviour of a stealer.',
       fp: 'Practically none.', combo: [['mc-session-token', 'mc-session-reflect', 'discord-token', 'browser-creds', 'launcher-accounts', 'crypto-wallets', 'app-creds'], ['discord-webhook', 'telegram-bot', 'other-webhooks', 'file-upload-hosts', 'raw-ip-url', 'etherhiding', 'tunnels-ddns', 'multipart-upload', 'http-client', 'http-url-open', 'raw-socket']] }
   ];
@@ -553,7 +565,7 @@
     const crit = findings.filter(f => f.sev === 'critical');
     if (crit.length) s = Math.max(s, 78 + Math.min(crit.length * 4, 18));
     let verdict;
-    if (fam.length || crit.some(c => ['credential-exfil-chain', 'remote-classload', 'discord-token', 'browser-creds', 'crypto-wallets', 'clipper', 'miner', 'etherhiding', 'defender-tamper', 'autorun', 'embedded-payload-b64', 'injection-discord-exodus'].includes(c.id))) verdict = 'malicious';
+    if (fam.length || crit.some(c => ['credential-exfil-chain', 'remote-classload', 'discord-token', 'browser-creds', 'crypto-wallets', 'clipper', 'miner', 'etherhiding', 'trojanized-mod', 'defender-tamper', 'autorun', 'embedded-payload-b64', 'injection-discord-exodus'].includes(c.id))) verdict = 'malicious';
     else if (s >= 45 || crit.length) verdict = 'suspicious';
     else if (s >= 22) verdict = 'review';
     else verdict = 'clean';

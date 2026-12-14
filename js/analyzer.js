@@ -48,10 +48,23 @@
   }
 
   /** Main entry. Returns { report, state } */
+  /** Files that were added to a signed jar after it was signed: the signer's list (META-INF/*.SF) does not name them. */
+  function unsignedFiles(entries) {
+    const covered = new Set(), dec = new TextDecoder(); let by = null;
+    for (const [name, e] of entries) {
+      if (!/^META-INF\/[^\/]+\.SF$/i.test(name) || e.data.length > 32 * 1024 * 1024) continue;
+      const text = dec.decode(e.data).replace(/\r\n?/g, '\n').replace(/\n /g, ''); let any = false;
+      for (const m of text.matchAll(/^Name: (.*)$/gm)) { covered.add(m[1]); any = true; }
+      if (any) by = name;
+    }
+    if (!by) return null;
+    const extra = []; for (const name of entries.keys()) if (!name.endsWith('/') && !/^META-INF\//i.test(name) && !covered.has(name)) extra.push(name);
+    return { by, covered: covered.size, classes: extra.filter(n => /\.class$/i.test(n)), other: extra.filter(n => !/\.class$/i.test(n)) };
+  }
   async function analyze(bytes, fileName, opts, progress, depth) {
     depth = depth || 0;
     const t0 = Date.now();
-    opts = Object.assign({ deepBudgetMs: 12000, emulate: true, online: true, maxNested: 25, nestedDepth: 3 }, opts || {});
+    opts = Object.assign({ deepBudgetMs: 12000, emulate: true, online: true, maxNested: 200, nestedBudgetMs: 60000, nestedDepth: 3 }, opts || {});
     const P = (pct, msg) => progress && progress(depth ? null : pct, (depth ? '  nested: ' : '') + msg);
     P(1, 'Hashing ' + fileName);
     const hashes = await UHash.all(bytes);
@@ -370,9 +383,10 @@
     const nested = [];
     const nestedZips = entries.filter(e => e.type === 'zip');
     if (depth < opts.nestedDepth) {
-      let n = 0;
-      for (const e of nestedZips) {
-        if (n++ >= opts.maxNested) { anomalies.push('Only the first ' + opts.maxNested + ' nested archives were scanned'); break; }
+      let n = 0; const until = Date.now() + opts.nestedBudgetMs;
+      for (const e of nestedZips.slice().sort((a, b) => (a.declared ? 1 : 0) - (b.declared ? 1 : 0))) { // jars the metadata does not mention go first
+        if (n >= opts.maxNested || Date.now() > until) { anomalies.push('Only the first ' + n + ' of ' + nestedZips.length + ' nested archives were scanned'); break; }
+        n++;
         P(83, 'Scanning nested archive ' + e.name);
         try {
           const child = await analyze(state.entries.get(e.name).data, e.name.slice(e.name.lastIndexOf('/') + 1), Object.assign({}, opts, { deepBudgetMs: Math.max(1500, opts.deepBudgetMs / 4), online: false }), progress, depth + 1);
@@ -401,7 +415,8 @@
     // ---- rules ----
     P(88, 'Evaluating ' + URules.RULES.length + ' detection rules');
     const iocs = URules.extractIOCs(allStrings);
-    const ctx = { strings: allStrings, refs, fields, classRefs, entries, manifest: meta.manifest || {}, meta, obf, decrypted, encodedPayloads, badClasses, zipAnomalies: anomalies.filter(a => !/time budget|Only the first/.test(a)), classNames, mixinSensitive, entrypointNetwork: Array.from(new Set(entrypointNetwork)), impersonation };
+    const unsigned = unsignedFiles(state.entries);
+    const ctx = { unsigned, strings: allStrings, refs, fields, classRefs, entries, manifest: meta.manifest || {}, meta, obf, decrypted, encodedPayloads, badClasses, zipAnomalies: anomalies.filter(a => !/time budget|Only the first/.test(a)), classNames, mixinSensitive, entrypointNetwork: Array.from(new Set(entrypointNetwork)), impersonation };
     // refs for constructor calls: record "X.<init>" from invokespecial — already in refs via 0xb7
     const findings = URules.evaluate(ctx);
     // nested results bubble up

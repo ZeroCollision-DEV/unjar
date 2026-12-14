@@ -4,6 +4,7 @@
  * conditional constant propagation over locals and stack, and uses what it learns to:
  *   - replace decryptor calls, string tables and hidden call sites with their real values
  *   - remove opaque branches, unreachable code, junk exception handlers and dead stores
+ *   - put strings back together that the code spells out one character at a time
  *   - undo control-flow flattening by threading each jump through the dispatcher
  *   - inline call proxies and constant getters
  * The result is ordinary bytecode again, laid out the way javac would, so the decompiler (or any
@@ -156,7 +157,7 @@
     scanMethod(cf, m, ins) {
       const cp = cf.cp, sig = k => { let s = this.signals.get(cf.name); if (!s) this.signals.set(cf.name, s = {}); s[k] = (s[k] || 0) + 1; this.program[k] = (this.program[k] || 0) + 1; this.suspect.set(m, true); };
       const isK = x => x && ((x.op >= 2 && x.op <= 17) || (x.op >= 18 && x.op <= 20 && cp[x.cpi] && cp[x.cpi].tag <= 6));
-      const stores = new Map(); let sw = false;
+      const stores = new Map(); let sw = false, run = 0;
       for (let i = 0; i < ins.length; i++) {
         const x = ins[i], op = x.op;
         if (op === 179) { const r = cp[x.cpi]; if (r && !(m.name === '<clinit>' && r.owner === cf.name)) this.writers.set(r.owner + '.' + r.name + ':' + r.desc, true); }
@@ -177,6 +178,10 @@
           sw = true; let k = i - 1; if (ins[k] && ins[k].op === 130) k -= 2; if (ins[k] && (ins[k].op === 21 || (ins[k].op >= 26 && ins[k].op <= 29))) { const e = stores.get(ins[k].idx) || [0, 0, 0]; if (x.cases.some(q => Math.abs(q.key) > 65535)) e[2] += 3; stores.set(ins[k].idx, e); }
         } else if ((op === 159 || op === 160) && isK(ins[i - 1]) && ins[i - 1].op >= 18 && Math.abs((cp[ins[i - 1].cpi] || {}).v) < 0x7fffffff && ins[i - 2] && (ins[i - 2].op === 21 || (ins[i - 2].op >= 26 && ins[i - 2].op <= 29))) { const e = stores.get(ins[i - 2].idx) || [0, 0, 0]; e[2]++; stores.set(ins[i - 2].idx, e); }
         else if (op === 191 && i && ins[i - 1].op === 1) sig('throw');
+        // text spelled out: sb.append('h'); sb.append('t'); ... or new String(new char[]{'h', 't', ...})
+        if (op === 182) { const r = cp[x.cpi]; if (r && r.name === 'append' && /^java\/lang\/StringBu/.test(r.owner) && r.desc[1] === 'C' && (isK(ins[i - 1]) || (ins[i - 1] && ins[i - 1].op === 146 && (isK(ins[i - 2]) || (ins[i - 2] && ins[i - 2].op >= 96 && ins[i - 2].op <= 131 && isK(ins[i - 3])))))) { if (++run === 5) sig('spell'); } else run = 0; }
+        else if (op === 85) run++; else if ((op === 183 || op === 184) && run >= 4) { const r = cp[x.cpi]; if (r && r.owner === 'java/lang/String' && r.desc.startsWith('([C)')) { sig('spell'); run = 0; } }
+        else if (op >= 153 && op <= 177) run = 0;
       }
       for (const [, n] of stores) if (n[1] >= 3 && n[2] >= 3) { sig('state'); break; } else if (n[0] >= 4 && sw) this.maybe.set(m, cf.name); // small state numbers count only next to other evidence
       for (const e of m.code.exc) {
@@ -199,7 +204,7 @@
       if (this.dirty) for (const [m, c] of this.maybe) if (this.active(c)) bump(c, m, 'state');
       return [...this.signals.keys()].filter(c => this.active(c));
     }
-    evidence(c) { const q = this.signals.get(c) || {}; return 2 * ((q.decrypt || 0) + (q.indy || 0) + (q.bytes || 0) + (q.state || 0)) + (q.handler || 0) + (q.throw || 0) + (q.field || 0) + (q.table || 0) + 0.34 * (q.arith || 0) + 0.5 * (q.proxy || 0); }
+    evidence(c) { const q = this.signals.get(c) || {}; return 2 * ((q.decrypt || 0) + (q.indy || 0) + (q.bytes || 0) + (q.state || 0) + (q.spell || 0)) + (q.handler || 0) + (q.throw || 0) + (q.field || 0) + (q.table || 0) + 0.34 * (q.arith || 0) + 0.5 * (q.proxy || 0); }
     forwards(o, n, d) { const was = this.dirty; this.dirty = true; const s = this.shapeOf(o, n, d); this.dirty = was; if (!was) this.shape.delete(o + '.' + n + d); return !!s && s.k === 'proxy'; }
     /** Is this class obfuscated (or part of an archive that mostly is)? Nothing is rewritten in classes that are not. */
     active(c) { let v = this.act.get(c); if (v === undefined) { v = this.evidence(c) >= 2 || (!!this.wide && this.evidence(c) > 0); this.act.set(c, v); } return v; }
@@ -592,9 +597,58 @@
         break;
       }
       this.deadStores(g, env); this.tidy(g, env);
+      if (this.spelled(g, env)) { this.deadStores(g, env); this.tidy(g, env); }
       if (env.flow) { if (this.shareUpdates(g)) this.tidy(g, env); }
       if (!env.strong) return null;
       return this.finish(g, env);
+    }
+
+    /** Join text that is assembled from constants only: a StringBuilder fed constants, or a char[] turned into a String.
+     *  Works inside one block and from the inside out, so builders nested in builders collapse too. */
+    spelled(g, env) {
+      const cp = env.pool.cp, blocks = reach(g), BUF = /^java\/lang\/StringBu(ilder|ffer)$/; let any = false;
+      const num = x => { if (!x) return undefined; if (x.op === 'K') return x.v.t === 'I' ? x.v.c : undefined; if (x.op >= 2 && x.op <= 8) return x.op - 3; if (x.op === 16 || x.op === 17) return x.val; if (x.op === 18 || x.op === 19) { const c = cp[x.cpi]; return c && c.tag === 3 ? c.v : undefined; } return undefined; };
+      const txt = x => { if (!x) return undefined; if (x.op === 'K') return x.v.t === 'S' ? x.v.c : undefined; if (x.op === 18 || x.op === 19) { const c = cp[x.cpi]; return c && c.tag === 8 ? c.v : undefined; } return undefined; };
+      const isDup = x => x && (x.op === 'DUP' || x.op === 89), isPop = x => x && (x.op === 'POP' || x.op === 87), slotOf = (x, short, long) => x && (x.op === short || (x.op >= long && x.op <= long + 3)) ? x.idx : -1;
+      const load = x => slotOf(x, 25, 42), store = x => slotOf(x, 58, 75), call = (x, op) => x && x.op === op ? cp[x.cpi] : null;
+      // is the slot read again before it is overwritten?
+      const reads = x => typeof x.op === 'number' && ((x.op >= 21 && x.op <= 45) || x.op === 132), writes = x => typeof x.op === 'number' && x.op >= 54 && x.op <= 78;
+      const wanted = (b, from, n) => {
+        const seen = new Set(), look = (q, i) => { for (; i < q.ins.length; i++) { const x = q.ins[i]; if (x.idx !== n) continue; if (reads(x)) return true; if (writes(x)) return false; } return succs(q).some(s => { if (seen.has(s)) return false; seen.add(s); return look(s, 0); }); };
+        return look(b, from) || b.h.some(h => look(h.to, 0));
+      };
+      const K = (v, pc) => ({ op: 'K', v: wrap(v, STR), note: 'spelled out in code', pc, spell: true });
+      const append = (ins, i) => { // a constant followed by append(...)
+        const r = call(ins[i + 1], 182); if (!r || r.name !== 'append' || !BUF.test(r.owner)) return undefined; const d = r.desc.slice(1, r.desc.indexOf(')')), c = num(ins[i]), t = txt(ins[i]);
+        if (t !== undefined) return d === STR || d === 'Ljava/lang/Object;' || d === 'Ljava/lang/CharSequence;' ? t : undefined;
+        if (c === undefined) return undefined; return d === 'C' ? String.fromCharCode(c & 65535) : d === 'I' ? String(c) : undefined;
+      };
+      const builder = (b, i) => {
+        const ins = b.ins, n0 = ins[i], c = n0.op === 187 && cp[n0.cpi]; if (!c || !BUF.test(c.name) || !isDup(ins[i + 1])) return false;
+        let j = i + 2, text = ''; const seed = txt(ins[j]); if (seed !== undefined) j++; const r = call(ins[j], 183); if (!r || r.name !== '<init>' || !BUF.test(r.owner) || r.desc !== (seed !== undefined ? '(' + STR + ')V' : '()V')) return false; text = seed || ''; j++;
+        const chain = () => { let t; while ((t = append(ins, j)) !== undefined) { text += t; j += 2; } }, done = () => { const q = call(ins[j], 182); return q && q.name === 'toString' && BUF.test(q.owner); };
+        chain(); if (done()) { ins.splice(i, j - i + 1, K(text, n0.pc)); return true; }
+        const n = store(ins[j]); if (n < 0) return false; j++;
+        const parts = [[i, j]]; // nobody else can see the builder yet, so code in between that leaves its slot alone does not matter
+        for (;;) {
+          while (j < ins.length && ins[j].idx !== n) j++;
+          const at = j; if (load(ins[j]) !== n) return false; j++; chain();
+          if (done()) { const keep = wanted(b, j + 1, n); ins.splice(at, j - at + 1, K(text, ins[at].pc)); if (!keep) for (const [p, q] of parts.reverse()) ins.splice(p, q - p); return true; }
+          if (j === at + 1 || !isPop(ins[j])) return false; j++; parts.push([at, j]);
+        }
+      };
+      const array = (b, i) => {
+        const ins = b.ins, size = num(ins[i]), na = ins[i + 1]; if (size === undefined || size < 1 || size > 20000 || !na || na.op !== 188 || na.atype !== 'C') return false;
+        let j = i + 2; const n = store(ins[j]), out = new Array(size).fill(0); if (n >= 0) j++; let got = 0;
+        while ((n >= 0 ? load(ins[j]) === n : isDup(ins[j])) && ins[j + 3] && ins[j + 3].op === 85) { const k = num(ins[j + 1]), c = num(ins[j + 2]); if (k === undefined || c === undefined || k < 0 || k >= size) return false; out[k] = c & 65535; got++; j += 4; }
+        if (!got) return false; let t = ''; for (const c of out) t += String.fromCharCode(c); const isNew = k => k >= 0 && ins[k] && ins[k].op === 187 && cp[ins[k].cpi].name === 'java/lang/String' && isDup(ins[k + 1]), ctor = k => { const r = call(ins[k], 183); return r && r.owner === 'java/lang/String' && r.name === '<init>' && r.desc === '([C)V'; }, val = k => { const r = call(ins[k], 184); return r && r.owner === 'java/lang/String' && /^(valueOf|copyValueOf)$/.test(r.name) && r.desc.startsWith('([C)'); };
+        let s = i, e = -1; // where the whole expression starts and ends
+        if (n < 0) { if (ctor(j) && isNew(i - 2)) { s = i - 2; e = j; } else if (val(j)) e = j; }
+        else if (isNew(j) && load(ins[j + 2]) === n && ctor(j + 3)) e = j + 3; else if (load(ins[j]) === n && ctor(j + 1) && isNew(i - 2)) { s = i - 2; e = j + 1; } else if (load(ins[j]) === n && val(j + 1)) e = j + 1;
+        if (e < 0 || (n >= 0 && wanted(b, e + 1, n))) return false; ins.splice(s, e - s + 1, K(t, ins[s].pc)); return true;
+      };
+      for (const b of blocks) { for (let ch = true, k = 0; ch && k < 60; k++) { ch = false; for (let i = b.ins.length - 1; i >= 0; i--) if (builder(b, i) || array(b, i)) { ch = any = true; i = Math.min(i, b.ins.length); } } for (const x of b.ins) if (x.spell) { x.spell = false; env.strong++; if (x.v.c.length > 1) this.found(env, x.v.c, 'spelled out in code'); } }
+      return any;
     }
 
     /** Turn what the analysis proved into code changes. */

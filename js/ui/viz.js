@@ -1,4 +1,4 @@
-/* Unjar — small visualisations: squarified treemap, entropy barcode, meter. */
+/* Unjar — small visualisations: squarified treemap, entropy barcode. */
 (function (root) {
   'use strict';
   const { h } = root.UI;
@@ -58,13 +58,5 @@
     return box;
   }
 
-  function meter(score, verdictCls) {
-    const m = h('div.meter');
-    const on = Math.round(score / 2.5);
-    const col = i => i < 9 ? 'var(--ok)' : i < 18 ? 'var(--med)' : i < 28 ? 'var(--high)' : 'var(--crit)';
-    for (let i = 0; i < 40; i++) m.appendChild(h('i', { style: i < on ? { background: col(i) } : {} }));
-    return m;
-  }
-
-  root.UViz = { squarify, treemap, barcode, meter, entropyColor };
+  root.UViz = { squarify, treemap, barcode, entropyColor };
 })(window);

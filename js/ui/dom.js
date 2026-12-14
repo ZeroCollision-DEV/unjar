@@ -38,12 +38,11 @@
   const fmtNum = n => n == null ? '—' : Number(n).toLocaleString('en-US');
   const dots = n => String(n || '').replace(/\//g, '.');
   const simple = n => { n = String(n || ''); const i = n.lastIndexOf('/'); return i < 0 ? n : n.slice(i + 1); };
-  const ago = t => { const s = (Date.now() - t) / 1000; if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + ' min ago'; if (s < 86400) return Math.floor(s / 3600) + ' h ago'; return Math.floor(s / 86400) + ' d ago'; };
+  const ago = t => { const s = (Date.now() - t) / 1000; if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + ' min ago'; if (s < 86400) return Math.floor(s / 3600) + ' hr ago'; const d = Math.floor(s / 86400); return d + (d === 1 ? ' day ago' : ' days ago'); };
 
-  // ---- icons: 16px, 1.5 stroke, square caps ----
-  const P = d => '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">' + d + '</svg>';
+  // ---- icons: 16px, 1.5 stroke ----
+  const P = d => '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
   const I = {
-    logo: '<svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M5 2.5h10M6 2.5v2.2c0 .6-.4 1-.8 1.3C4 6.8 3.5 8 3.5 9.4v6.1c0 1.1.9 2 2 2h9c1.1 0 2-.9 2-2V9.4c0-1.4-.5-2.6-1.7-3.4-.4-.3-.8-.7-.8-1.3V2.5" stroke="currentColor" stroke-width="1.5"/><path d="M7 10.5l-1.6 1.6L7 13.7M13 10.5l1.6 1.6L13 13.7M11 9.8l-2 4.6" stroke="currentColor" stroke-width="1.3"/></svg>',
     upload: P('<path d="M8 11V2.5M4.5 6L8 2.5 11.5 6M2.5 10.5v3h11v-3"/>'),
     file: P('<path d="M3.5 1.5h6l3 3v10h-9z M9.5 1.5v3h3"/>'),
     folder: P('<path d="M1.5 3.5h5l1.5 1.5h6.5v8.5h-13z"/>'),
@@ -60,7 +59,7 @@
     lock: P('<rect x="3" y="7" width="10" height="7.5"/><path d="M5 7V5a3 3 0 016 0v2"/>'),
     sun: P('<circle cx="8" cy="8" r="3"/><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3 3l1 1M12 12l1 1M3 13l1-1M12 4l1-1"/>'),
     moon: P('<path d="M13.5 10A6 6 0 016 2.5a6 6 0 107.5 7.5z"/>'),
-    gear: P('<circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/>'),
+    gear: P('<path d="M1.5 4.5h7M12.5 4.5h2M1.5 11.5h2M7.5 11.5h7"/><circle cx="10.5" cy="4.5" r="2"/><circle cx="5.5" cy="11.5" r="2"/>'),
     ext: P('<path d="M9 2.5h4.5V7M13.5 2.5L7 9M11.5 9.5v4h-9v-9h4"/>'),
     trash: P('<path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 10h6.6L12 4"/>'),
     pulse: P('<path d="M1 8h3l2-5 4 10 2-5h3"/>'),
@@ -104,7 +103,7 @@
     const close = () => { scrim.remove(); document.removeEventListener('keydown', onKey); onClose && onClose(); };
     const onKey = e => { if (e.key === 'Escape') close(); };
     const footer = h('div.m-f', (actions || [{ label: 'Close' }]).map(a => h('button.btn' + (a.cls || ''), { on: { click: async () => { if (a.run) { const r = await a.run(); if (r === false) return; } close(); } } }, a.label)));
-    const m = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', 'aria-modal': 'true' }, h('div.m-h', h('h3', title)), h('div.m-b', body), footer);
+    const m = h('div.modal' + (wide ? '.wide' : ''), { role: 'dialog', 'aria-modal': 'true', 'aria-label': title }, h('div.m-h', h('h3', title)), h('div.m-b', body), footer);
     const scrim = h('div.scrim', { on: { mousedown: e => { if (e.target === scrim) close(); } } }, m);
     document.body.appendChild(scrim); document.addEventListener('keydown', onKey);
     const f = m.querySelector('input,textarea,select,.btn.pri,.btn.danger'); if (f) setTimeout(() => f.focus(), 30);

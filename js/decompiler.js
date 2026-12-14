@@ -513,12 +513,21 @@
     for (const e of exc) { if (!handlerTypes.has(e.handler)) handlerTypes.set(e.handler, new Set()); handlerTypes.get(e.handler).add(e.type || 'java/lang/Throwable'); }
 
     // ---- locals naming ----
-    const declared = new Set();
+    const declared = new Set(); const tmpUsed = new Map();
     const localNames = new Map(); // key slot|kind -> name
     const usedNames = new Set(paramNames), slotBase = env.slotBase || 0; if (env.avoid) env.avoid.forEach(n => usedNames.add(n));
     if (!isStatic) usedNames.add('this');
     const paramSlots = new Map();
     { let s = isStatic ? 0 : 1; pd.args.forEach((d, i) => { paramSlots.set(s, { name: paramNames[i], desc: d }); declared.add(paramNames[i]); s += cat(d); }); }
+    // One variable assigned on several branches has several debug entries. Obfuscators rename each entry on its own; undo that.
+    const sameVar = new Map();
+    { const top = v => { while (sameVar.has(v)) v = sameVar.get(v); return v; }, bySlot = new Map(); for (const v of lvt) { if (!bySlot.has(v.index)) bySlot.set(v.index, []); bySlot.get(v.index).push(v); }
+      for (const vs of bySlot.values()) if (new Set(vs.map(v => v.name)).size > 1) for (const B of vs) for (const A of vs) {
+        if (A === B || A.desc !== B.desc || A.name === B.name || A.start >= B.start) continue;
+        const flows = insns.some((x, i) => { if (x.pc < A.start || x.pc >= A.start + Math.max(A.len, 1)) return false; if (x.op >= 54 && x.op <= 78 && x.idx === A.index) return false; const nx = insns[i + 1]; return x.target === B.start || (nx && nx.pc === B.start && x.op !== 167 && x.op !== 200 && !(x.op >= 172 && x.op <= 177) && x.op !== 191); });
+        if (flows) { const a = top(A), b = top(B); if (a !== b) sameVar.set(a, b); }
+      }
+      for (const v of lvt.slice()) { const t = top(v); if (t !== v) v.shown = t.name; } }
     function lvtEntry(slot, pc) {
       for (const v of lvt) if (v.index === slot && pc >= v.start && pc <= v.start + v.len) return v;
       return null;
@@ -530,7 +539,7 @@
       const v = lvtEntry(slot, pc);
       if (v && validIdent(v.name)) {
         const gt = lvtt.find(t => t.index === slot && t.start === v.start);
-        return { k: 'local', i: slot, name: v.name, jt: v.desc, gdesc: gt ? gt.desc : null, ldesc: v.desc };
+        return { k: 'local', i: slot, name: v.shown || v.name, jt: v.desc, gdesc: gt ? gt.desc : null, ldesc: v.desc };
       }
       if (ps && (!jtHint || kindOf(ps.desc) === kindOf(jtHint)) && !(kindOf(ps.desc) === 'a' && (webs || (webs = buildWebs()))(slot, pc, jtHint))) return { k: 'local', i: slot, name: ps.name, jt: ps.desc };
       const kind = kindOf(jtHint || OBJ);
@@ -633,6 +642,7 @@
     }
 
     function halfBuilt(e) { return e.k === 'uninit' || e.k === 'lit' || e.k === 'this' || (e.k === 'newarr' && e.building && !!e.init); }
+    function tmpName(n) { const k = tmpUsed.get(n) || 0; tmpUsed.set(n, k + 1); return k ? n + '_' + k : n; } // a new value gets a new name: its type may differ
     function execBlock(b, stack) {
       const S = b.stmts;
       const pop = () => { if (!stack.length) return { k: 'raw', s: '/* stack underflow */', jt: OBJ }; return stack.pop(); };
@@ -648,7 +658,7 @@
             if (!affected && st.k === 'assign' && (st.target.k === 'field' || st.target.k === 'aget')) affected = (function () { let f = false; walkExpr(e, x => { if (x.k === 'field' && st.target.k === 'field' && x.name === st.target.name || x.k === 'aget' && st.target.k === 'aget') f = true; }); return f; })();
             if (!affected && st.k === 'iinc') affected = refsLocal(e, st.i);
             if (affected && st.k !== 'iinc' && !(st.k === 'assign' && st.v === e)) {
-              const t = { k: 'local', i: -1, name: 'tmp' + b.start + '_' + i, jt: e.jt || OBJ, synthTmp: true };
+              const t = { k: 'local', i: -1, name: tmpName('tmp' + b.start + '_' + i), jt: e.jt || OBJ, synthTmp: true };
               S.push({ k: 'assign', target: t, v: e, decl: true });
               stack[i] = Object.assign({}, t);
             }
@@ -1190,14 +1200,15 @@
       outS.push(loop);
       return Math.min(exitPc, to);
     }
-    function countContinues(list, depth) {
+    function countContinues(list, depth, own) { // own: also count jumps to this loop's label from inner loops
       let n = 0;
       for (const s of list) {
-        if (s.k === 'continue' && !s.label && depth === 0) n++;
-        if (s.k === 'if') { n += countContinues(s.then, depth); if (s.els) n += countContinues(s.els, depth); }
-        if (s.k === 'try') { n += countContinues(s.body, depth); s.catches.forEach(c => n += countContinues(c.body, depth)); }
-        if (s.k === 'switch') s.cases.forEach(c => n += countContinues(c.body, depth));
-        if (s.k === 'block') n += countContinues(s.body, depth);
+        if (s.k === 'continue' && (s.label ? s.label === own : depth === 0)) n++;
+        if (s.k === 'if') { n += countContinues(s.then, depth, own); if (s.els) n += countContinues(s.els, depth, own); }
+        if (s.k === 'try') { n += countContinues(s.body, depth, own); s.catches.forEach(c => n += countContinues(c.body, depth, own)); if (s.fin) n += countContinues(s.fin, depth, own); }
+        if (s.k === 'switch') s.cases.forEach(c => n += countContinues(c.body, depth, own));
+        if (s.k === 'block' || s.k === 'sync') n += countContinues(s.body, depth, own);
+        if (s.k === 'loop' && own) n += countContinues(s.body, depth + 1, own);
       }
       return n;
     }
@@ -1489,6 +1500,7 @@
       stmts = unlabel(stmts, used()); // labels nothing jumps to any more
       if (used().size) { jumps(); stmts = unlabel(stmts, used()); stmts = catches(stmts); }
       stmts = norm(stmts, used());
+      settleTemps(stmts); counted(stmts);
       const n = webCounts(stmts); stmts = sugar(stmts, n);
       // a catch inside another catch needs a name of its own
       (function own(l, held) { for (const s of l) {
@@ -1636,7 +1648,7 @@
         if (open.length === 1 && ending(t.body) && i + 1 < l.length && !l.slice(i + 1).some(q => q.k === 'label') && mentions(l.slice(i + 1), open[0].v)) { open[0].body.push(...l.slice(i + 1)); l = l.slice(0, i + 1); }
         const c = t.catches[t.catches.length - 1], th = c.body[c.body.length - 1]; if (!th || th.k !== 'throw' || !th.e || th.e.name !== c.v) continue; const F = c.body.slice(0, -1);
         const any = c.types.every(q => q === null), rs = l[i - 1];
-        if (t.catches.length === 1 && rs && rs.k === 'assign' && rs.target.k === 'local' && F.length === 1) { // resource = ...; try { ... } catch (Throwable t) { close, addSuppressed; throw t; }
+        if (t.catches.length === 1 && !t.fin && rs && rs.k === 'assign' && rs.target.k === 'local' && F.length === 1) { // resource = ...; try { ... } catch (Throwable t) { close, addSuppressed; throw t; }
           const g = F[0].k === 'if' && !F[0].els && F[0].then.length === 1 ? F[0].then[0] : F[0], nm = rs.target.name; const isClose = q => q && q.k === 'expr' && q.e.k === 'call' && q.e.name === 'close' && q.e.desc === '()V' && q.e.obj && q.e.obj.name === nm;
           if (g.k === 'try' && g.body.length === 1 && isClose(g.body[0]) && g.catches.length === 1 && g.catches[0].body.length === 1 && g.catches[0].body[0].k === 'expr' && g.catches[0].body[0].e.name === 'addSuppressed') {
             const shut = q => isClose(q) || (q.k === 'if' && !q.els && q.then.length === 1 && isClose(q.then[0])), b = unfinally(t.body, 1, q => shut(q[0]), true, F);
@@ -1645,13 +1657,15 @@
         }
         if (!any || !F.length || mentions(F, c.v)) continue; const key = text(F), same = q => text(q) === key; let ok = true;
         const b = unfinally(t.body, F.length, same, true, F); if (!b) continue; const cs = []; for (const q of t.catches.slice(0, -1)) { const d = unfinally(q.body, F.length, same, true, F); if (!d) { ok = false; break; } cs.push(d); } if (!ok) continue;
-        t.body = b; t.catches = t.catches.slice(0, -1); cs.forEach((d, k) => t.catches[k].body = d); t.fin = F;
+        const kept = t.catches.slice(0, -1); cs.forEach((d, k) => kept[k].body = d);
+        if (t.fin) { t.body = [{ k: 'try', body: b, catches: kept, fin: F }]; t.catches = []; continue; } // an outer finally was recovered earlier: this one goes inside it
+        t.body = catches(b); t.catches = kept; t.fin = F; // with the outer copies gone, an inner finally may show
         const en = l[i - 1]; // monitorenter; try { ... } finally { monitorexit }
         if (!t.catches.length && F.length === 1 && F[0].k === 'expr' && F[0].e.mon === 'exit' && en && en.k === 'expr' && en.e.mon === 'enter') {
           let on = en.e.a, from = i - 1; const pv = l[i - 2]; if (pv && pv.k === 'assign' && pv.target.k === 'local' && on.k === 'local' && pv.target.name === on.name && !mentions(t.body, on.name) && !mentions(l.slice(i + 1), on.name)) { on = pv.v; from--; }
           l = l.slice(0, from).concat([{ k: 'sync', e: on, body: t.body }], l.slice(i + 1)); i = from; continue;
         }
-        if (!t.catches.length && t.body.length === 1 && t.body[0].k === 'try' && !t.body[0].fin) { const q = t.body[0]; t.body = q.body; t.catches = q.catches; t.res = q.res; }
+        if (!t.catches.length && t.body.length === 1 && t.body[0].k === 'try' && !t.body[0].fin) { const q = t.body[0]; t.body = q.body; t.catches = q.catches; t.res = q.res; if (t.catches.length) i--; }
       }
       for (const t of l) if (t.k === 'try' && !t.res && !t.fin && t.catches.length && t.body.length === 1 && t.body[0].k === 'try' && t.body[0].res && !t.body[0].catches.length) { t.res = t.body[0].res; t.body = t.body[0].body; }
       return l;
@@ -1678,6 +1692,37 @@
         return out;
       };
       return go(l, fall, 0);
+    }
+    /** Flattened code repeats the step of a counted loop in front of every jump back: i++; continue;  ->  for (...; i++) { ... continue; } */
+    function counted(l) {
+      const step = q => { const e = q && q.k === 'expr' && q.e; if (!e || e.target && e.target.k !== 'local') return null; return e.k === 'postinc' ? e.target.name + '+' + e.delta : e.k === 'compound' && e.v && e.v.k === 'lit' ? e.target.name + e.op + e.v.v : null; };
+      for (let i = 0; i < l.length; i++) {
+        const s = l[i]; for (const q of listsOf(s)) counted(q); if (s.fin) counted(s.fin);
+        if (s.k !== 'loop' || s.dowhile || s.forInit || s.each) continue;
+        const own = s.labelObj && s.labelObj.label, mine = (q, deep) => q && q.k === 'continue' && (q.label ? q.label === own : !deep);
+        const f = s.body[0]; if (!s.c && f && f.k === 'if' && !f.els && f.then.length === 1 && f.then[0].k === 'break' && !f.then[0].label) { s.c = neg(f.c); s.body.shift(); }
+        const prev = l[i - 1], t = prev && prev.k === 'assign' && prev.target.k === 'local' && prev.target.web ? prev.target : null;
+        if (t && s.c) { let reads = false; walkExpr(s.c, x => { if (x.k === 'local' && x.name === t.name) reads = true; });
+          const at = []; let sig = null, ok = reads, upd = null;
+          const look = (b, deep, fin) => { b.forEach((q, j) => { if (mine(q, deep)) { const g = step(b[j - 1]); if (!g || fin || (sig !== null && g !== sig)) ok = false; else { sig = g; at.push([b, b[j - 1]]); upd = b[j - 1]; } } for (const c of listsOf(q)) look(c, deep || q.k === 'loop', fin || !!q.fin || q.k === 'sync'); if (q.fin) look(q.fin, deep, true); }); };
+          look(s.body, false, false);
+          if (ok && at.length) {
+            const z = s.body[s.body.length - 1]; let tail = true;
+            if (!mine(z, false)) { if (step(z) === sig) at.push([s.body, z]); else if (!endsAbruptly(z)) tail = false; }
+            if (tail && sig.startsWith(t.name) && !/[\w$]/.test(sig[t.name.length])) { for (const [b, q] of at) { const j = b.indexOf(q); if (j >= 0) b.splice(j, 1); } s.forInit = prev; s.forUpd = upd; l.splice(i - 1, 1); i--; }
+          } }
+        const idle = b => { const z = b[b.length - 1]; if (!z) return; if (mine(z, false)) { b.pop(); idle(b); } else if (z.k === 'if') { idle(z.then); if (z.els) { idle(z.els); if (!z.els.length) z.els = null; } if (!z.then.length) { if (z.els) { z.c = neg(z.c); z.then = z.els; z.els = null; } else if (isPure(z.c)) { b.pop(); idle(b); } } } else if (z.k === 'try' && !z.fin && z.body.length > 1) { idle(z.body); z.catches.forEach(c => idle(c.body)); } };
+        idle(s.body);
+      }
+    }
+    /** T tmp = f(); ...; T x = tmp;  ->  T x = f(); ...   when tmp has no other use and x is not touched in between. */
+    function settleTemps(top) {
+      const uses = new Map(), count = e => walkExpr(e, x => { if (x.synthTmp) uses.set(x.name, (uses.get(x.name) || 0) + 1); }); eachStmt(top, s => { exprsOf(s).forEach(count); });
+      const touches = (s, name) => { let hit = false; const at = e => walkExpr(e, x => { if (x.k === 'local' && x.name === name) hit = true; }); eachStmt([s], q => { exprsOf(q).forEach(at); if (q.target) at(q.target); if (q.catches && q.catches.some(c => c.v === name)) hit = true; }); return hit; };
+      const go = l => { for (const s of l) { for (const q of listsOf(s)) go(q); if (s.fin) go(s.fin); }
+        for (let i = 0; i < l.length; i++) { const a = l[i]; if (a.k !== 'assign' || !a.target.synthTmp || uses.get(a.target.name) !== 1) continue;
+          for (let j = i + 1; j < l.length; j++) { const b = l[j]; if (b.k === 'assign' && b.target.k === 'local' && !b.target.synthTmp && b.v.k === 'local' && b.v.synthTmp && b.v.name === a.target.name) { if (!l.slice(i, j).some(s => touches(s, b.target.name))) { b.v = a.v; l[i] = b; l.splice(j, 1); } break; } if (b.k === 'label' || touches(b, a.target.name)) break; } } };
+      go(top);
     }
     /** for-each loops and switches on strings. */
     function sugar(l, n) {
@@ -1810,7 +1855,7 @@
         // for-loop recovery
         if (s.k === 'loop' && !s.dowhile && s.c && s.forInit === undefined && r.length) {
           const prev = r[r.length - 1]; const lastB = s.body[s.body.length - 1];
-          if (prev.k === 'assign' && prev.target.k === 'local' && lastB && isIncOf(lastB, prev.target) && refsLocal(s.c, prev.target.i) && countContinues(s.body, 0) === 0) {
+          if (prev.k === 'assign' && prev.target.k === 'local' && lastB && isIncOf(lastB, prev.target) && refsLocal(s.c, prev.target.i) && countContinues(s.body, 0, s.labelObj && s.labelObj.label) === 0) {
             r.pop();
             s.forInit = prev; s.body.pop(); s.forUpd = lastB;
           }

@@ -53,14 +53,15 @@
 
     render() {
       this.treeEl = h('div.tree', { role: 'tree' });
-      this.filterIn = h('input.in', { placeholder: 'Filter files…', style: { width: '100%' }, on: { input: e => { this.filter = e.target.value.trim(); this.renderTree(); } } });
-      const searchIn = h('input.in', { placeholder: 'Search code, strings, calls…', style: { flex: 1 }, on: { keydown: e => { if (e.key === 'Enter') this.search(searchIn.value, modeSel.value); } } });
-      const modeSel = h('select.in', { style: { width: '86px' } }, h('option', { value: 'text' }, 'Fast'), h('option', { value: 'code' }, 'Code'), h('option', { value: 'regex' }, 'Regex'));
-      const side = h('div.ide-side', h('div.s-h', this.filterIn, h('div', { style: { display: 'flex', gap: '6px' } }, searchIn, modeSel)), this.treeEl);
+      const modeSel = h('select.in', { 'aria-label': 'What to search', on: { change: () => { hint(); go(false); } } }, h('option', { value: 'files' }, 'Files'), h('option', { value: 'text' }, 'Text and calls'), h('option', { value: 'code' }, 'Source code'), h('option', { value: 'regex' }, 'Regex'));
+      const hint = () => { this.filterIn.placeholder = modeSel.value === 'files' ? 'Find a file' : 'Search, then Enter'; };
+      const go = enter => { const v = this.filterIn.value.trim(); if (modeSel.value === 'files') { this.filter = v; this.renderTree(); } else if (enter) this.search(v, modeSel.value); else if (!v) { this.filter = ''; this.renderTree(); } };
+      this.filterIn = h('input.in', { 'aria-label': 'Search this mod', on: { input: () => go(false), keydown: e => { if (e.key === 'Enter') go(true); } } }); hint();
+      const side = h('div.ide-side', h('div.s-h', this.filterIn, modeSel), this.treeEl);
       this.tabsEl = h('div.ide-tabs');
       this.barEl = h('div.ide-bar');
-      this.viewEl = h('div.ide-view', h('div.empty', h('b', 'Pick a file'), 'Classes open decompiled. Strings the emulator decrypted are marked inline.'));
-      this.statusEl = h('div.ide-status', h('span', fmtNum(this.report.stats.classes) + ' classes'), h('span', fmtNum(this.report.stats.entries) + ' entries'), h('span', this.mapLabel ? 'Names: ' + this.mapLabel : 'Names: as compiled'));
+      this.viewEl = h('div.ide-view', h('div.empty', h('b', 'Choose a file')));
+      this.statusEl = h('div.ide-status', h('span', fmtNum(this.report.stats.classes) + ' classes'), h('span', this.mapLabel ? 'Names: ' + this.mapLabel : 'Names: as compiled'));
       const main = h('div.ide-main', this.tabsEl, this.barEl, this.viewEl, this.statusEl);
       this.tree = this.buildTree();
       // expand the first-level dirs with classes
@@ -83,7 +84,7 @@
         for (const d of dirs) {
           const open = this.expanded.has(d.path);
           this.treeEl.appendChild(h('div.n', { style: { paddingLeft: 10 + depth * 14 + 'px' }, on: { click: () => { open ? this.expanded.delete(d.path) : this.expanded.add(d.path); this.renderTree(); } } },
-            h('span.tw', open ? '▾' : '▸'), h('span.ic', icon(/\.jar!?$/.test(d.name) ? 'jar' : 'folder')), d.risk >= 2 ? h('span.dot.r' + d.risk) : null, h('span.nm', d.name), h('span.ct', d.count)));
+            h('span.tw', open ? '▾' : '▸'), h('span.ic', icon(/\.jar!?$/.test(d.name) ? 'jar' : 'folder')), h('span.nm', d.name), d.risk >= 2 && !open ? h('span.dot.r' + d.risk) : null));
           if (open) walk(d, depth + 1);
         }
         const files = n.files.slice().sort((a, b) => (b.cls ? 1 : 0) - (a.cls ? 1 : 0) || a.path.localeCompare(b.path));
@@ -96,7 +97,7 @@
       const ic = f.cls ? 'cls' : f.isJar ? 'jar' : /^(png|jpeg|gif)$/.test(f.entry.type) ? 'img' : 'file';
       const on = this.active && this.active.path === f.path;
       return h('div.n' + (on ? '.on' : ''), { style: { paddingLeft: 10 + depth * 14 + 'px' }, title: f.path, on: { click: () => this.open(f.path) } },
-        h('span.tw', ''), h('span.ic', icon(ic)), f.risk ? h('span.dot.r' + f.risk) : null, h('span.nm', f.cls ? name.replace(/\.class$/, '') : name), f.entry.disguised ? h('span.tag', { style: { marginLeft: '6px', color: 'var(--crit)' } }, f.entry.type) : null);
+        h('span.tw', ''), h('span.ic', icon(ic)), h('span.nm', f.cls ? name.replace(/\.class$/, '') : name), f.entry.disguised ? h('span.sev.critical', f.entry.type) : null, f.risk >= 2 ? h('span.dot.r' + f.risk) : null);
     }
 
     /** open by entry path or class internal name. opts: {method, line, find} */
@@ -112,7 +113,7 @@
     renderTabs() {
       clear(this.tabsEl);
       for (const t of this.tabs) this.tabsEl.appendChild(h('div.t' + (t === this.active ? '.on' : ''), { title: t.path, on: { click: () => { this.active = t; this.renderTabs(); this.renderView(); }, auxclick: e => { if (e.button === 1) this.close(t); } } },
-        t.f.risk ? h('span.dot.r' + t.f.risk) : null, simple(t.path).replace(/\.class$/, t.f.cls ? '.java' : '.class'), h('span.x', { on: { click: e => { e.stopPropagation(); this.close(t); } } }, icon('x'))));
+        simple(t.path).replace(/\.class$/, t.f.cls ? '.java' : '.class'), h('span.x', { on: { click: e => { e.stopPropagation(); this.close(t); } } }, icon('x'))));
     }
 
     renderBar(t) {
@@ -120,25 +121,30 @@
       if (!t) return;
       const f = t.f;
       if (f.cls) {
-        const seg = h('div.seg', [['java', 'Java'], ['bytecode', 'Bytecode'], ['cp', 'Constant pool'], ['hex', 'Hex']].map(([k, l]) => h('button' + (t.view === k ? '.on' : ''), { on: { click: () => { t.view = k; this.renderView(); } } }, l)));
-        const mapSel = h('select.in', { style: { height: '26px', fontSize: '12px' }, title: 'Name mappings', on: { change: e => this.setMappings(e.target.value) } },
-          h('option', { value: 'none' }, 'Names: as compiled'),
-          h('option', { value: 'builtin' }, 'Names: Yarn (built-in)'),
-          ...this.yarnTargets().map(v => h('option', { value: 'yarn:' + v }, 'Names: Yarn ' + v + ' (download)')),
-          h('option', { value: 'file' }, 'Names: load mapping file…'));
+        const seg = h('div.seg', [['java', 'Java'], ['bytecode', 'Bytecode'], ['cp', 'Constants'], ['hex', 'Hex']].map(([k, l]) => h('button' + (t.view === k ? '.on' : ''), { on: { click: () => { t.view = k; this.renderView(); } } }, l)));
+        const mapSel = h('select.in', { on: { change: e => this.setMappings(e.target.value) } },
+          h('option', { value: 'none' }, 'As compiled'),
+          h('option', { value: 'builtin' }, 'Yarn (built in)'),
+          ...this.yarnTargets().map(v => h('option', { value: 'yarn:' + v }, 'Yarn ' + v + ' (download)')),
+          h('option', { value: 'file' }, 'Load a mapping file…'));
         mapSel.value = this.opts.remap ? (this.mapChoice || 'builtin') : 'none';
-        const tg = (k, label, title) => h('label.chk', { title }, h('input', { type: 'checkbox', checked: this.opts[k], on: { change: e => { this.opts[k] = e.target.checked; this.renderView(); } } }), label);
-        this.barEl.append(...[seg, t.view === 'java' ? mapSel : null, t.view === 'java' ? tg('fold', 'Deobfuscate', 'Decrypt strings, resolve hidden calls and restore control flow') : t.view === 'bytecode' ? tg('fold', 'Cleaned', 'Show the bytecode after deobfuscation') : null, t.view === 'java' ? tg('rename', 'Readable names', 'Replace names the obfuscator destroyed with descriptive ones') : null, t.view === 'java' ? tg('inlineLambdas', 'Inline lambdas') : null, h('div.sp'),
-          t.view === 'java' ? h('button.btn.xs', { on: { click: () => { this.opts.outline = !this.opts.outline; this.renderView(); } } }, icon('list'), 'Outline') : null,
-          h('button.btn.xs', { on: { click: () => this.copyCurrent() } }, icon('copy'), 'Copy'),
-          h('button.btn.xs', { title: 'Save this class', on: { click: () => this.downloadCurrent() } }, icon('down'), 'Save'),
-          h('button.btn.xs', { title: 'Download the whole jar as source or cleaned classes', on: { click: () => this.app.openDownloads() } }, icon('down'), 'All source')].filter(Boolean));
+        const tg = (k, label) => h('label.chk', h('input', { type: 'checkbox', checked: this.opts[k], on: { change: e => { this.opts[k] = e.target.checked; this.popOpen = true; this.renderView(); } } }), label);
+        const pop = h('div.pop', t.view === 'java' ? [h('label', 'Minecraft names', mapSel), tg('fold', 'Undo obfuscation'), tg('rename', 'Replace scrambled names'), tg('inlineLambdas', 'Show lambdas inline'), tg('outline', 'Show method list')] : tg('fold', 'Undo obfuscation'));
+        const optBtn = h('button.btn.xs', { 'aria-expanded': String(!!this.popOpen), on: { click: e => { e.stopPropagation(); this.popOpen ? shut() : open(); } } }, 'Options');
+        const away = e => { if (!pop.contains(e.target) && !optBtn.contains(e.target)) shut(); };
+        const open = () => { this.popOpen = true; optBtn.setAttribute('aria-expanded', 'true'); this.barEl.appendChild(pop); document.addEventListener('mousedown', away); document.addEventListener('keydown', esc); };
+        const esc = e => { if (e.key === 'Escape') shut(); };
+        const shut = () => { this.popOpen = false; optBtn.setAttribute('aria-expanded', 'false'); pop.remove(); document.removeEventListener('mousedown', away); document.removeEventListener('keydown', esc); };
+        this.barEl.append(...[seg, h('div.sp'), t.view === 'java' || t.view === 'bytecode' ? optBtn : null,
+          h('button.btn.xs', { on: { click: e => copy(this.currentText(), e.currentTarget) } }, h('span.lbl', 'Copy')),
+          h('button.btn.xs', { on: { click: () => this.app.openDownloads() } }, 'Download')].filter(Boolean));
+        if (this.popOpen && (t.view === 'java' || t.view === 'bytecode')) open(); else this.popOpen = false;
       } else {
         const isText = f.entry.type === 'text';
         const seg = h('div.seg', [['auto', isText ? 'Text' : /png|jpeg|gif/.test(f.entry.type) ? 'Preview' : 'Info'], ['hex', 'Hex']].map(([k, l]) => h('button' + (t.view === k ? '.on' : ''), { on: { click: () => { t.view = k; this.renderView(); } } }, l)));
-        this.barEl.append(seg, h('span.dim.mono', { style: { fontSize: '11.5px' } }, f.entry.type + ' · ' + fmtBytes(f.entry.size) + ' · entropy ' + f.entry.entropy.toFixed(2)), h('div.sp'),
-          isText ? h('button.btn.xs', { on: { click: () => this.copyCurrent() } }, icon('copy'), 'Copy') : null,
-          h('button.btn.xs', { on: { click: () => this.downloadCurrent() } }, icon('down'), 'Save'));
+        this.barEl.append(seg, h('span.dim.small', fmtBytes(f.entry.size)), h('div.sp'),
+          isText ? h('button.btn.xs', { on: { click: e => copy(this.currentText(), e.currentTarget) } }, h('span.lbl', 'Copy')) : null,
+          h('button.btn.xs', { on: { click: () => this.downloadCurrent() } }, 'Download'));
       }
     }
     yarnTargets() { const rows = this.report.versions.rows.filter(r => r.obf && (r.status === true || r.status === 'warn')).map(r => r.v); return rows.length ? rows.slice(-3) : ['1.21.11']; }
@@ -196,10 +202,10 @@
         // mark lines with IOC strings
         code.querySelectorAll('.tk-str.ioc').forEach(s => s.closest('.l').classList.add('mark'));
         if (t.view === 'java' && this.opts.outline && content.members) {
-          v.appendChild(h('div.outline', content.members.filter(m => m.kind !== 'class').map(m => h('div', { on: { click: () => this.gotoLine(m.line) } }, h('span.k', m.kind === 'field' ? 'F' : 'M'), m.name))));
+          v.appendChild(h('div.outline', content.members.filter(m => m.kind !== 'class').map(m => h('div', { on: { click: () => this.gotoLine(m.line) } }, m.name + (m.kind === 'field' ? '' : '()')))));
         }
         const st = content.stats;
-        this.statusEl.firstChild.textContent = t.view === 'java' && st ? st.methods + ' methods · ' + (st.failed ? st.failed + ' failed · ' : '') + (content.decrypted && content.decrypted.length ? content.decrypted.length + ' decrypted · ' : '') + (content.cleaned ? this.app.cleanedText(content.cleaned) + ' · ' : '') + lines.length + ' lines' : lines.length + ' lines';
+        this.statusEl.firstChild.textContent = t.view === 'java' && st ? st.methods + ' methods · ' + (st.failed ? st.failed + ' failed · ' : '') + (content.decrypted && content.decrypted.length ? content.decrypted.length + ' decrypted strings · ' : '') + (content.cleaned ? this.app.cleanedText(content.cleaned) + ' · ' : '') + lines.length + ' lines' : lines.length + ' lines';
         if (t.goto) { const g = t.goto; t.goto = null; requestAnimationFrame(() => this.goto(g, content)); }
         return;
       }
@@ -262,7 +268,7 @@
       row.classList.remove('flash'); void row.offsetWidth; row.classList.add('flash');
     }
 
-    copyCurrent() { const c = this.current; if (!c) return; copy(c.content.text != null ? c.content.text : new TextDecoder().decode(c.content.bytes)); }
+    currentText() { const c = this.current; return !c ? '' : c.content.text != null ? c.content.text : new TextDecoder().decode(c.content.bytes); }
     downloadCurrent() {
       const c = this.current; if (!c) return; const t = c.t;
       if (c.content.text != null) { const pub = t.view === 'java' && /^(?:[\w@ ]+ )?(?:class|interface|enum|record|@interface) ([\w$]+)/m.exec(c.content.text); download((pub ? pub[1] : simple(t.path).replace(/\.class$/, '')) + (t.view === 'java' ? '.java' : '.txt'), c.content.text, 'text/plain'); }
@@ -276,12 +282,12 @@
         if (mode === 'regex') new RegExp(q);
         const res = await this.app.api('search', { scanId: this.scanId, q, mode: mode === 'regex' ? 'regex' : mode === 'code' ? 'code' : 'text' });
         clear(this.treeEl);
-        this.treeEl.appendChild(h('div', { style: { padding: '6px 10px', display: 'flex', alignItems: 'center' } }, h('span.label', fmtNum(res.length) + ' results'), h('span', { style: { flex: 1 } }), h('button.btn.xs.ghost', { on: { click: () => this.renderTree() } }, 'Back to files')));
+        this.treeEl.appendChild(h('div', { style: { padding: '4px 10px 8px', display: 'flex' } }, h('span.dim', fmtNum(res.length) + (res.length === 1 ? ' result' : ' results')), h('span.sp'), h('button.link', { on: { click: () => { this.filterIn.value = ''; this.filter = ''; this.renderTree(); } } }, 'Back to files')));
         for (const r of res.slice(0, 600)) {
           const target = r.kind === 'class' ? r.value : r.kind === 'code' ? r.cls : r.locs && r.locs[0] && r.locs[0].cls;
           const loc = r.kind === 'code' ? { line: r.line } : r.locs && r.locs[0] ? { method: r.locs[0].m, find: r.kind === 'string' ? r.value : simple(r.value).split('.').pop() } : null;
-          this.treeEl.appendChild(h('div.n', { style: { display: 'block', whiteSpace: 'normal', lineHeight: '1.45' }, on: { click: () => { if (target) this.open(target, loc); else if (r.locs && r.locs[0] && r.locs[0].file) this.open(r.locs[0].file, { find: r.value }); } } },
-            h('div.label', { style: { marginBottom: '3px' } }, r.kind + (target ? ' · ' + simple(target) : '')), h('div.mono', { style: { fontSize: '11.5px', overflowWrap: 'anywhere' } }, r.kind === 'class' || r.kind === 'call' ? dots(r.value) : r.value)));
+          this.treeEl.appendChild(h('div.n.hit', { on: { click: () => { if (target) this.open(target, loc); else if (r.locs && r.locs[0] && r.locs[0].file) this.open(r.locs[0].file, { find: r.value }); } } },
+            h('div.dim', target ? simple(target) : r.kind), h('div.mono', r.kind === 'class' || r.kind === 'call' ? dots(r.value) : r.value)));
         }
       } catch (e) { clear(this.treeEl).appendChild(h('div.empty', h('b', 'Search failed'), e.message)); }
     }

@@ -10,7 +10,8 @@ Static analyzer for Minecraft mods. Unjar decompiles a `.jar`, decrypts obfuscat
 - **Downloads.** Deobfuscated source, plain decompiled source, a cleaned `.jar` for other tools, the recovered strings, and a Tiny v2 file of the names that were changed.
 - **Webhook detector.** Finds Discord, Slack, Guilded and Telegram endpoints, including ones assembled at runtime. Each can be copied, checked for liveness, or (Discord) deleted after a confirmation step.
 - **Malware families.** SilentNet, WeedHack/Majanito, PussyRAT/MaksStealer, the Stargazers loader and fractureiser. Each match has a confidence level and links to the research.
-- **82 behaviour rules.** Combination rules require the evidence to be in the same class or method.
+- **86 behaviour rules.** Combination rules require the evidence to be in the same class or method.
+- **Trojanised copies of real mods.** If a jar was signed by its author, Unjar compares the signed file list with what is in the jar and reports classes that were added later.
 - **Mappings.** Intermediary names are mapped to Yarn automatically from a built-in dictionary. You can also download exact Yarn builds, or load Tiny v1/v2, ProGuard, TSRG/TSRG2, SRG or CSRG files.
 - **Metadata and compatibility.** Reads Fabric, Quilt, Forge, NeoForge, Bukkit/Paper, Velocity and BungeeCord metadata, and builds a compatibility matrix for 1.21 → 26.3 that accounts for Java 21/25 and obfuscated/unobfuscated releases.
 - **Other report views:** mixin map, capability matrix, entropy barcode, package treemap, nested-jar recursion, jar diff, and Modrinth hash verification.
@@ -21,6 +22,7 @@ Static analyzer for Minecraft mods. Unjar decompiles a `.jar`, decrypts obfuscat
 | Technique | What Unjar does | Seen in |
 | --- | --- | --- |
 | Encrypted strings and string tables | Runs the decryptor in the emulator and puts the text back | Zelix KlassMaster, Allatori, Skidfuscator, qProtect, Branchlock, Grunt |
+| Text spelled out one character at a time | Joins `StringBuilder` and `char[]` sequences of calculated characters back into the string | SilentNet |
 | `invokedynamic` call hiding | Resolves each call site to the method or field it really uses | Zelix KlassMaster, qProtect |
 | Control-flow flattening | Follows the dispatcher and restores the original order | Grunt, qProtect |
 | Opaque predicates, jumps through exceptions | Removes branches that can never be taken and turns exception jumps into plain ones | Skidfuscator, Zelix KlassMaster, Branchlock |
@@ -60,7 +62,7 @@ Then open http://localhost:8000.
 ```
 index.html            page shell, CSP
 css/style.css         all styles (dark + light)
-assets/               fonts (IBM Plex, OFL), favicon
+assets/               fonts (IBM Plex and our own pixel font), landscapes, block icons, favicon
   samples/            harmless fake stealer for the "Scan a sample" button
 data/yarn-names.json  intermediary → Yarn names (lazy-loaded, 2.2 MB)
 js/
@@ -108,4 +110,4 @@ Findings add weight by severity: 0–21 is clean, 22–44 is worth a look, and 4
 
 Static analysis can miss malware. Code downloaded at runtime, native libraries, and code written to look harmless can all get through. A clean result means "nothing found", not "safe".
 
-The built-in mapping dictionary is derived from [Yarn](https://github.com/FabricMC/yarn) (CC0). Fonts are IBM Plex (SIL Open Font License).
+The built-in mapping dictionary is derived from [Yarn](https://github.com/FabricMC/yarn) (CC0). Text is set in IBM Plex (SIL Open Font License); the pixel font, jar drawings, landscapes and block icons were made for Unjar. Unjar is not an official Minecraft product and is not affiliated with Mojang or Microsoft.

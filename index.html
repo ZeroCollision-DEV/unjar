@@ -5,14 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Unjar · Minecraft mod analyzer</title>
   <meta name="description" content="Decompile, deobfuscate and scan Minecraft mods for token stealers, RAT loaders and webhooks. Supports 1.21 to 26.3. Runs entirely in your browser.">
-  <meta name="theme-color" content="#0f0e0c">
+  <meta name="theme-color" content="#12241e">
   <meta property="og:title" content="Unjar · Minecraft mod analyzer">
-  <meta property="og:description" content="Open the jar before Minecraft does. Client-side decompiler and malware scanner for Fabric, Forge, NeoForge and Quilt mods.">
+  <meta property="og:description" content="Check a Minecraft mod before you install it. Decompiler and malware scanner that runs in your browser.">
   <meta property="og:type" content="website">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://cdn.modrinth.com https://cdn.discordapp.com; font-src 'self'; connect-src 'self' https://api.modrinth.com https://meta.fabricmc.net https://maven.fabricmc.net https://discord.com https://discordapp.com https://api.telegram.org; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="preload" href="assets/fonts/plex-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/fonts/unjar-block.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="preload" href="assets/fonts/plex-mono-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/style.css">
 </head>
@@ -25,7 +26,8 @@
   <script src="js/ui/dom.js"></script>
   <script src="js/ui/highlight.js"></script>
   <script src="js/ui/viz.js"></script>
-  <script src="js/ui/motion.js"></script>
+  <script src="js/ui/jar.js"></script>
+  <script src="js/ui/scene.js"></script>
   <script src="js/ui/code.js"></script>
   <script src="js/app.js"></script>
 </body>
