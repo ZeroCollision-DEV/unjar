@@ -169,7 +169,8 @@
       const localName = decodeName(b.subarray(p + 30, p + 30 + nlen), u16(b, p + 6) & 0x800);
       if (localName !== e.name) { e.nameMismatch = localName; anomalies.push('Local/central name mismatch: ' + e.name + ' vs ' + localName); }
       e.dataStart = p + 30 + nlen + xlen;
-      e.dir = e.name.endsWith('/');
+      e.dir = e.name.endsWith('/') && !e.usize;
+      if (!e.dir && e.name.endsWith('/')) { anomalies.push('File disguised as a directory: ' + e.name); e.name = e.name.replace(/\/+$/, ''); } // `Foo.class/` hides a class from most tools
       if (seen.has(e.name)) { e.duplicate = true; anomalies.push('Duplicate entry name: ' + e.name); }
       seen.set(e.name, e);
       if (e.name.includes('..') || e.name.startsWith('/')) anomalies.push('Path traversal style entry name: ' + e.name);
@@ -187,7 +188,19 @@
 
   function isZip(b) { return b.length > 4 && b[0] === 0x50 && b[1] === 0x4b && (b[2] === 3 || b[2] === 5) ; }
 
-  /** Write a store-only zip from [{name, data(Uint8Array|string)}]. */
+  /** Like write(), but compressed where the browser can do it. */
+  async function pack(files) {
+    if (typeof CompressionStream === 'undefined') return write(files);
+    const te = new TextEncoder(); const out = [];
+    for (const f of files) {
+      const data = typeof f.data === 'string' ? te.encode(f.data) : f.data; let raw = null;
+      if (data.length > 80 && !/\.(png|jpe?g|ogg|jar|zip|gif)$/i.test(f.name)) { try { raw = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer()); } catch (e) { raw = null; } }
+      out.push({ name: f.name, data, raw: raw && raw.length < data.length ? raw : null });
+    }
+    return write(out);
+  }
+
+  /** Write a zip from [{name, data(Uint8Array|string)}]. */
   function write(files) {
     const te = new TextEncoder();
     const parts = []; const central = []; let off = 0;
@@ -196,19 +209,19 @@
     const ddate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
     for (const f of files) {
       const name = te.encode(f.name);
-      const data = typeof f.data === 'string' ? te.encode(f.data) : f.data;
+      const data = typeof f.data === 'string' ? te.encode(f.data) : f.data, body = f.raw || data, method = f.raw ? 8 : 0;
       const crc = crc32(data);
       const lh = new Uint8Array(30 + name.length); const dv = new DataView(lh.buffer);
-      dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x800, true); dv.setUint16(8, 0, true);
+      dv.setUint32(0, 0x04034b50, true); dv.setUint16(4, 20, true); dv.setUint16(6, 0x800, true); dv.setUint16(8, method, true);
       dv.setUint16(10, dtime, true); dv.setUint16(12, ddate, true); dv.setUint32(14, crc, true);
-      dv.setUint32(18, data.length, true); dv.setUint32(22, data.length, true); dv.setUint16(26, name.length, true);
+      dv.setUint32(18, body.length, true); dv.setUint32(22, data.length, true); dv.setUint16(26, name.length, true);
       lh.set(name, 30);
       const ch = new Uint8Array(46 + name.length); const cv = new DataView(ch.buffer);
-      cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x800, true);
+      cv.setUint32(0, 0x02014b50, true); cv.setUint16(4, 20, true); cv.setUint16(6, 20, true); cv.setUint16(8, 0x800, true); cv.setUint16(10, method, true);
       cv.setUint16(12, dtime, true); cv.setUint16(14, ddate, true); cv.setUint32(16, crc, true);
-      cv.setUint32(20, data.length, true); cv.setUint32(24, data.length, true); cv.setUint16(28, name.length, true);
+      cv.setUint32(20, body.length, true); cv.setUint32(24, data.length, true); cv.setUint16(28, name.length, true);
       cv.setUint32(42, off, true); ch.set(name, 46);
-      parts.push(lh, data); central.push(ch); off += lh.length + data.length;
+      parts.push(lh, body); central.push(ch); off += lh.length + body.length;
     }
     let cdSize = 0; for (const c of central) cdSize += c.length;
     const end = new Uint8Array(22); const ev = new DataView(end.buffer);
@@ -217,5 +230,5 @@
     return new Blob([...parts, ...central, end], { type: 'application/zip' });
   }
 
-  root.UZip = { open, write, crc32, isZip, inflateRaw };
+  root.UZip = { open, write, pack, crc32, isZip, inflateRaw };
 })(typeof self !== 'undefined' ? self : this);

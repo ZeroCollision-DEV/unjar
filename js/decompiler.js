@@ -95,6 +95,7 @@
     switch (c.k) {
       case 'cond': if (c.a && (c.a.jt === 'F' || c.a.jt === 'D') && c.op !== '==' && c.op !== '!=') return { k: 'not', a: c }; return { k: 'cond', op: FLIP[c.op], a: c.a, b: c.b, jt: 'Z' };
       case 'not': return c.a;
+      case 'tern': if (c.jt === 'Z') return { k: 'tern', c: c.c, a: neg(c.a), b: neg(c.b), jt: 'Z' }; break;
       case 'and': return { k: 'or', a: neg(c.a), b: neg(c.b), jt: 'Z' };
       case 'or': return { k: 'and', a: neg(c.a), b: neg(c.b), jt: 'Z' };
       case 'lit': if (typeof c.v === 'boolean') return lit(!c.v, 'Z'); if (typeof c.v === 'number') return lit(!c.v, 'Z'); break;
@@ -131,6 +132,13 @@
     walkExpr(e, x => { if (x.k === 'local' && x.i === idx) f = true; });
     return f;
   }
+  /** The type a variable must have to hold both. */
+  const FAMILY = [['java/util/List', /^java\/util\/(\w*List|Vector|Stack)$/], ['java/util/Set', /^java\/util\/\w*Set$/], ['java/util/Map', /^java\/util\/(concurrent\/)?\w*(Map|Hashtable)$/], ['java/util/Collection', /^java\/util\/(\w*(List|Set|Deque|Queue)|Collection|Vector)$/], ['java/io/InputStream', /InputStream$/], ['java/io/OutputStream', /(OutputStream|PrintStream)$/], ['java/io/Reader', /Reader$/], ['java/io/Writer', /Writer$/], ['java/lang/Number', /^java\/(lang\/(Integer|Long|Short|Byte|Double|Float|Number)|math\/Big\w+)$/], ['java/lang/Exception', /Exception$/], ['java/lang/Throwable', /(Exception|Error|Throwable)$/], ['java/lang/CharSequence', /^java\/lang\/(String|StringBuilder|StringBuffer|CharSequence)$/]];
+  function commonType(a, b, supersOf) {
+    if (a === b) return a; if (a === 'null' || !a) return b; if (b === 'null' || !b) return a; const O = 'Ljava/lang/Object;'; if (a === O || b === O || a[0] !== 'L' || b[0] !== 'L') return O;
+    const x = a.slice(1, -1), y = b.slice(1, -1); if (supersOf) { const up = n => [n, ...supersOf(n)], ux = up(x), uy = up(y); const hit = ux.find(n => n !== 'java/lang/Object' && uy.includes(n)); if (hit) return 'L' + hit + ';'; }
+    for (const [n, re] of FAMILY) if (re.test(x) && re.test(y)) return 'L' + n + ';'; return O;
+  }
   function walkExpr(e, fn) {
     if (!e || typeof e !== 'object') return;
     fn(e);
@@ -147,24 +155,31 @@
     return fn(e) || e;
   }
 
+  /** Outer$Inner -> Outer.Inner; numbers (anonymous classes) and leading or trailing $ stay. */
+  const dotted = s => s.replace(/(?<=[^$.])\$(?=[A-Za-z_$][^]*)(?!\$*$)/g, '.').split('.').map(safeId).join('.');
+  function safeId(n) { if (n === '<init>' || n === '<clinit>') return n; if (/^[A-Za-z_$][\w$]*$/.test(n)) return RESERVED.has(n) ? n + '_' : n; const t = n.replace(/[^\p{ID_Continue}$]/gu, '_'); return /^[\p{ID_Start}$_]/u.test(t) ? t : '_' + t; }
+  /** The class that the class n (short name) is written inside, or null. */
+  function nestParent(n) {
+    const cut = n.lastIndexOf('/') + 1, s = n.slice(cut), d = s.replace(/(?<=[^$.])\$(?=[A-Za-z_$][^]*)(?!\$*$)/g, '.'), k = d.lastIndexOf('.');
+    if (k > 0) return n.slice(0, cut + k); const m = s.match(/^(.*?[^$])\$\d/); return m ? n.slice(0, cut) + m[1] : null;
+  }
+
   /* ---------------- Main ---------------- */
   function decompileClass(cf, opts) {
     opts = opts || {};
     const names = opts.names || {};
     const mapCls = n => (names.cls ? names.cls(n) : n) || n;
-    const mapField = (o, n, d) => (names.field ? names.field(o, n, d) : n) || n;
-    const mapMethod = (o, n, d) => (names.method ? names.method(o, n, d) : n) || n;
-    const imports = new Set();
+    const mapField = (o, n, d) => safeId((names.field ? names.field(o, n, d) : n) || n);
+    const mapMethod = (o, n, d) => safeId((names.method ? names.method(o, n, d) : n) || n);
+    const part = opts.part || null; // set when this class is printed inside another one
+    const imports = part ? part.imports : new Set(), taken = part ? part.taken : new Map(['Object', 'String', 'Integer', 'Long', 'Boolean', 'Class', 'Override', 'Throwable', 'Exception', 'System', 'Math', 'Thread'].map(n => [n, 'java/lang/' + n])), inlined = part ? part.inlined : new Set(), kept = part ? part.kept : new Set();
     const thisName = mapCls(cf.name);
-    const thisPkg = thisName.includes('/') ? thisName.slice(0, thisName.lastIndexOf('/')) : '';
+    const thisPkg = part ? part.pkg : thisName.includes('/') ? thisName.slice(0, thisName.lastIndexOf('/')) : '';
     const decrypted = [];
     const simple = internal => {
-      const n = mapCls(internal);
-      const pkg = n.includes('/') ? n.slice(0, n.lastIndexOf('/')) : '';
-      let s = n.slice(n.lastIndexOf('/') + 1);
-      if (pkg && pkg !== thisPkg && pkg !== 'java/lang') imports.add(n.replace(/\//g, '.').replace(/\$/g, '.'));
-      // inner classes: Outer$Inner -> Outer.Inner (if not anonymous)
-      s = s.replace(/\$(?=[A-Za-z_])/g, '.');
+      const n = mapCls(internal), cut = n.lastIndexOf('/'), pkg = cut > 0 ? n.slice(0, cut) : '', s = dotted(n.slice(cut + 1)), head = s.split('.')[0], full = (pkg ? pkg + '/' : '') + head;
+      if (!taken.has(head)) taken.set(head, full); else if (taken.get(head) !== full && pkg) return pkg.split('/').map(safeId).join('.') + '.' + s; // two classes of the same name: spell this one out
+      if (pkg && pkg !== thisPkg && pkg !== 'java/lang') imports.add(pkg.split('/').map(safeId).join('.') + '.' + head);
       return s;
     };
     const tn = d => typeName(d, simple);
@@ -179,10 +194,12 @@
     const isIface = cf.access & ACC.INTERFACE, isEnum = cf.access & ACC.ENUM, isAnno = cf.access & ACC.ANNOTATION;
     const rec = cf.attrs.Record;
     const annLines = annotationLines(cf.attrs, simple);
-    let kind = isAnno ? '@interface' : isIface ? 'interface' : isEnum ? 'enum' : rec ? 'record' : 'class';
-    let mods = root.UClass.accessString(cf.access & ~(ACC.SYNCHRONIZED) & ~(isIface ? ACC.ABSTRACT : 0) & ~(isEnum || rec ? ACC.FINAL : 0), 'class');
+    const self = (cf.attrs.InnerClasses || []).find(e => e.inner === cf.name), constBody = isEnum && cf.superName !== 'java/lang/Enum'; // the body of one enum constant
+    let kind = isAnno ? '@interface' : isIface ? 'interface' : constBody ? 'class' : isEnum ? 'enum' : rec ? 'record' : 'class';
+    let mods = root.UClass.accessString((self && part ? self.access & ~ACC.STATIC : cf.access) & ~(ACC.SYNCHRONIZED) & ~(isIface ? ACC.ABSTRACT : 0) & ~(isEnum ? ACC.ABSTRACT : 0) & ~(isEnum || rec ? ACC.FINAL : 0), 'class');
+    const header0 = head => part && kind === 'class' && !outerOf(cf.name) ? 'static ' + head : head;
     if (cf.access & ACC.SYNTHETIC) mods = (mods + ' /* synthetic */').trim();
-    const shortName = thisName.slice(thisName.lastIndexOf('/') + 1);
+    const shortName = dotted(thisName.slice(thisName.lastIndexOf('/') + 1)).split('.').pop();
     let head = (mods ? mods + ' ' : '') + kind + ' ' + shortName;
     let sup = cf.superName && cf.superName !== 'java/lang/Object' && cf.superName !== 'java/lang/Enum' && cf.superName !== 'java/lang/Record' ? simple(cf.superName) : null;
     let ifs = cf.interfaces.filter(x => !(isAnno && x === 'java/lang/annotation/Annotation')).map(simple);
@@ -194,7 +211,7 @@
         if (s.ifs.length) ifs = s.ifs;
       } catch (e) { /* ignore */ }
     }
-    if (rec) head += '(' + rec.map(c => tn(c.desc) + ' ' + c.name).join(', ') + ')';
+    if (rec) head += '(' + rec.map(c => { let t = null; try { if (c.attrs && c.attrs.Signature) t = sigParser(c.attrs.Signature, simple).field(); } catch (e) {} return (t || tn(c.desc)) + ' ' + mapField(cf.name, c.name, c.desc); }).join(', ') + ')';
     if (sup && !isIface) head += ' extends ' + sup;
     if (ifs.length) head += (isIface ? ' extends ' : ' implements ') + ifs.join(', ');
 
@@ -202,74 +219,111 @@
     let ind = 1;
     const B = (s, i) => body.push('    '.repeat(i == null ? ind : i) + s);
 
-    // enum constants
-    if (isEnum) {
-      const consts = cf.fields.filter(f => f.access & ACC.ENUM).map(f => mapField(cf.name, f.name, f.desc));
-      if (consts.length) { B(consts.join(',\n    ') + ';'); B(''); }
+    const fieldDescs = {}; for (const f of cf.fields) fieldDescs[f.name] = f.desc;
+    const initOf = new Map(); // static field -> initialiser text taken from <clinit>
+    const enumArgs = new Map(); let enumDone = false;
+    const hoist = (stmts, print, note, P) => {
+      let last = -1, valuesInit = null; const own = e => e.k === 'field' && !e.obj && e.owner === cf.name; const free = e => { let ok = true; walkExpr(e, x => { if (x.k === 'local' || x.k === 'stk' || x.k === 'raw' || x.k === 'uninit' || x.k === 'caught') ok = false; }); return ok; };
+      const take = () => {
+        const s = stmts[0]; if (!s || s.k !== 'assign' || !own(s.target) || !free(s.v)) return false;
+        if (isEnum && s.target.name === '$VALUES' && enumArgs.size === cf.fields.filter(f => f.access & ACC.ENUM).length) { valuesInit = s; stmts.shift(); return true; }
+        const ix = cf.fields.findIndex(f => f.name === s.target.name && f.desc === s.target.desc), f = cf.fields[ix]; if (!f || ix <= last || !(f.access & ACC.STATIC) || f.attrs.ConstantValue) return false;
+        if (isEnum && (f.access & ACC.ENUM)) { const v = s.v; if (v.k !== 'new' || v.args.length < 2 || v.args[0].k !== 'lit' || v.args[1].k !== 'lit') return false; const a = v.args.slice(2); enumArgs.set(f, (a.length ? '(' + a.map(print).join(', ') + ')' : '')); if (v.cls !== cf.name) { const b = P.anonBody && P.anonBody(v, P, 2); enumArgs.set(f, b ? (b.args.length ? '(' + b.args.join(', ') + ')' : '') + ' {\n' + b.lines.join('\n') + '\n}' : enumArgs.get(f) + ' /* body: ' + simple(v.cls) + ' */'); } }
+        else initOf.set(f, [print(s.v), note(s.v)]);
+        last = ix; stmts.shift(); return true;
+      };
+      while (take()); enumDone = isEnum && cf.fields.filter(f => f.access & ACC.ENUM).every(f => enumArgs.has(f));
+      if (isEnum && !enumDone) { enumArgs.clear(); if (valuesInit) stmts.unshift(valuesInit); } return true;
+    };
+
+    /** The body of an anonymous class, for printing at the `new` that creates it. Null when it has to stay a class of its own. */
+    const anonCache = new Map(), chain = part && part.chain || [cf.name];
+    const anonBody = (e, P, skip) => {
+      const key = e.cls + '|' + e.args.map(a => a.k === 'local' ? a.name : a.k).join(); if (anonCache.has(key)) return anonCache.get(key);
+      let out = null; try { out = makeAnon(e, P, skip || 0); } catch (err) { out = null; } if (out) inlined.add(e.cls); else kept.add(e.cls); anonCache.set(key, out); return out;
+    };
+    function makeAnon(e, P, skip) {
+      const a = opts.classOf && opts.classOf(e.cls); if (!a || chain.includes(a.name) || chain.length > 5 || a.interfaces.length > 1) return null;
+      const me = (a.attrs.InnerClasses || []).find(q => q.inner === a.name); if (!skip && (me ? me.name !== null : !/\$\d+$/.test(a.name))) return null; if (a.access & ACC.INTERFACE || (!skip && a.access & ACC.ENUM)) return null;
+      const inits = a.methods.filter(m => m.name === '<init>'); if (inits.length !== 1 || !inits[0].code || inits[0].desc !== e.desc || a.methods.some(m => m.name === '<clinit>')) return null;
+      const ctor = inits[0], ins = disassemble(ctor.code.code), pos = new Map(), ds = parseMethodDesc(ctor.desc).args; let sl = 1; ds.forEach((d, i) => { pos.set(sl, i); sl += cat(d); });
+      const load = x => x && x.op >= 21 && x.op <= 45 && pos.has(x.idx) ? pos.get(x.idx) : -1, given = i => { const q = e.args[i]; return q.k === 'this' ? (part && part.anon ? '\u0002' : simple(cf.name) + '.this') : q.k === 'local' ? q.name : isPure(q) ? printExpr(q, P, 14) : '\u0002'; };
+      const subst = new Map(); let k = 0; const grab = () => { while (ins[k] && ins[k].op === 42 && load(ins[k + 1]) >= 0 && ins[k + 2] && ins[k + 2].op === 181 && a.cp[ins[k + 2].cpi].owner === a.name && (a.fields.find(f => f.name === a.cp[ins[k + 2].cpi].name) || { access: 0 }).access & ACC.SYNTHETIC) { subst.set(a.cp[ins[k + 2].cpi].name, given(load(ins[k + 1]))); k += 3; } };
+      grab(); if (!ins[k] || ins[k].op !== 42) return null; k++; const sup = []; while (load(ins[k]) >= 0) { sup.push(load(ins[k])); k++; } if (!ins[k] || ins[k].op !== 183 || a.cp[ins[k].cpi].owner !== a.superName || parseMethodDesc(a.cp[ins[k].cpi].desc).args.length !== sup.length) return null; k++; grab();
+      const own = { imports, taken, inlined, kept, pkg: thisPkg, chain: chain.concat(a.name), anon: true, subst, up: part && part.subst, outer: P.outer, rest: ins[k] && ins[k].op !== 177 }; const r = decompileClass(a, Object.assign({}, opts, { part: own })); if (r.stats.failed) return null;
+      const text = r.body.join('\n'), nm = simple(a.name).replace(/[$.]/g, '\\$&'); if (/[\u0001\u0002]/.test(text) || new RegExp('(^|[^\\w$])' + nm + '(?![\\w$])').test(text)) return null;
+      stats.gotos += r.stats.gotos; let sig = null; if (typeof a.attrs.Signature === 'string') { try { const q = sigParser(a.attrs.Signature, simple).cls(); sig = q.ifs.length ? q.ifs[0] : q.sup; } catch (err) {} }
+      return { type: sig || simple(a.interfaces[0] || a.superName), args: sup.filter((q, i) => i >= skip).map(i => printExpr(e.args[i], P, 1)), lines: r.body };
     }
 
-    // fields
-    const fieldDescs = {};
-    for (const f of cf.fields) {
-      fieldDescs[f.name] = f.desc;
-      if (isEnum && (f.access & ACC.ENUM)) continue;
-      if (rec && !(f.access & ACC.STATIC)) continue;
-      const fm = annotationLines(f.attrs, simple);
-      fm.forEach(a => B(a));
-      let t = tn(f.desc);
-      if (f.attrs.Signature && typeof f.attrs.Signature === 'string') { try { t = sigParser(f.attrs.Signature, simple).field(); } catch (e) {} }
-      const m = root.UClass.accessString(f.access, 'field');
-      let line = (m ? m + ' ' : '') + t + ' ' + mapField(cf.name, f.name, f.desc);
-      if (f.attrs.ConstantValue) { const c = cf.cp[f.attrs.ConstantValue]; if (c) line += ' = ' + printExpr(coerce(lit(c.tag === 8 ? c.v : c.v, c.tag === 8 ? STR : c.tag === 5 ? 'J' : c.tag === 4 ? 'F' : c.tag === 6 ? 'D' : 'I'), f.desc), { simple, mapField, mapMethod, thisName: cf.name }); }
-      if (f.access & ACC.SYNTHETIC) line += ' /* synthetic */';
-      memberLines.push({ line: body.length, kind: 'field', name: f.name, desc: f.desc });
-      B(line + ';');
+    /** For a non-static member class: the class whose instance its constructors take first. */
+    function outerOf(n) {
+      const t = opts.outers || (opts.outers = new Map()); if (t.has(n)) return t.get(n); let out = null; const c = n === cf.name ? cf : opts.classOf && /\$/.test(n) ? opts.classOf(n) : null, e = c && (c.attrs.InnerClasses || []).find(q => q.inner === n);
+      if (e && e.outer && e.name && !(e.access & (ACC.STATIC | ACC.INTERFACE | ACC.ENUM)) && !c.attrs.Record && opts.classOf && opts.classOf(e.outer)) { const ks = c.methods.filter(m => m.name === '<init>'); if (ks.length && ks.every(m => m.desc.startsWith('(L' + e.outer + ';'))) out = e.outer; }
+      t.set(n, out); return out;
     }
-    if (cf.fields.length) B('');
-
+    const mine = outerOf(cf.name); let subst = part && part.subst || null;
+    if (mine) { subst = new Map(subst || []); for (const f of cf.fields) if (f.access & ACC.SYNTHETIC && f.desc === 'L' + mine + ';') subst.set(f.name, simple(mine) + '.this'); }
     // lambda bodies (inlined at their use sites)
     const lambdaCache = new Map(); const inlinedLambdas = new Set();
-    const lambdaBody = (name, desc) => {
-      const key = name + desc;
+    const lambdaBody = (name, desc, caps, outer) => {
+      const key = name + desc; caps = caps || [];
       if (lambdaCache.has(key)) { const v = lambdaCache.get(key); if (v) inlinedLambdas.add(key); return v; }
       lambdaCache.set(key, null);
       const lm = cf.methods.find(x => x.name === name && x.desc === desc);
       if (!lm || !lm.code || !(lm.access & ACC.SYNTHETIC)) return null;
       const lpd = parseMethodDesc(lm.desc); const lvt = lm.code.attrs.LocalVariableTable || [];
-      let sl = lm.access & ACC.STATIC ? 0 : 1; const used = new Set(); const params = [];
-      lpd.args.forEach(d => { const e = lvt.find(v => v.index === sl && v.start === 0); let n = e && validIdent(e.name) ? e.name : guessName(d, sl, simple); while (used.has(n)) n += '_'; used.add(n); params.push(n); sl += cat(d); });
+      let sl = lm.access & ACC.STATIC ? 0 : 1; const used = new Set(outer ? outer.names : []), slotBase = outer && !lvt.length ? outer.base : 0; const params = [];
+      lpd.args.forEach(d => { const e = lvt.find(v => v.index === sl && v.start === 0); if (params.length < caps.length) { params.push(caps[params.length]); sl += cat(d); return; } let n = e && validIdent(e.name) ? e.name : guessName(d, sl + slotBase, simple); while (used.has(n)) n += '_'; used.add(n); params.push(n); sl += cat(d); });
       try {
-        const r = decompileMethod(cf, lm, params, { simple, mapCls, mapField, mapMethod, opts, fieldDescs, decrypted, thisName: cf.name, lambdaBody });
-        const v = { params, lines: r.lines };
+        const r = decompileMethod(cf, lm, params, { simple, mapCls, mapField, mapMethod, opts, fieldDescs, decrypted, thisName: cf.name, lambdaBody, slotBase, avoid: outer ? outer.names : null, anonBody: opts.inlineLambdas !== false ? anonBody : null, subst, up: part && part.up, outerOf });
+        const v = { params: params.slice(caps.length), lines: r.lines };
         lambdaCache.set(key, v); inlinedLambdas.add(key); return v;
       } catch (e) { return null; }
     };
     if (opts.inlineLambdas !== false) {
       // decompile users first so we know which lambdas got inlined
       for (const m of cf.methods) if (!m.name.startsWith('lambda$') && m.code) { try { decompileMethod(cf, m, parseMethodDesc(m.desc).args.map((d, i) => 'p' + i), { simple: () => '', mapCls, mapField, mapMethod, opts: Object.assign({}, opts, { resolveCall: null, resolveStatic: null }), fieldDescs, decrypted: [], thisName: cf.name, lambdaBody }); } catch (e) {} }
+      lambdaCache.clear(); decrypted.length = 0; // that pass used placeholder names
     }
+    /** Enum and record members the compiler generates; printing them would not compile. */
+    const implied = m => {
+      if (isEnum && (m.access & ACC.STATIC) && ((m.name === 'values' && m.desc === '()[L' + cf.name + ';') || (m.name === 'valueOf' && m.desc === '(Ljava/lang/String;)L' + cf.name + ';') || (m.name === '$values' && m.access & ACC.SYNTHETIC))) return true;
+      if (m.access & ACC.BRIDGE && m.access & ACC.SYNTHETIC && m.code && !(m.access & ACC.STATIC)) { // only forwards to the method with the precise types
+        let ins; try { ins = disassemble(m.code.code); } catch (e) { return false; } const calls = ins.filter(x => x.op >= 182 && x.op <= 186), c = calls.length === 1 && cf.cp[calls[0].cpi]; if (c && c.name === m.name && (c.owner === cf.name || c.owner === cf.superName) && ins.every(x => x.op <= 45 || x.op === 192 || x === calls[0] || (x.op >= 172 && x.op <= 177))) return true;
+      }
+      if (!rec || !m.code) return false; let ins; try { ins = disassemble(m.code.code); } catch (e) { return false; }
+      if (/^(toString|hashCode|equals)$/.test(m.name) && ins.length < 7) return ins.some(x => { const c = x.op === 186 && cf.cp[x.cpi], b = c && (cf.attrs.BootstrapMethods || [])[c.bsm], h = b && cf.cp[b.ref]; return h && h.ref && h.ref.owner === 'java/lang/runtime/ObjectMethods'; });
+      if (ins.length === 3 && m.desc.startsWith('()') && rec.some(c => c.name === m.name && m.desc === '()' + c.desc) && ins[0].op === 42 && ins[1].op === 180 && cf.cp[ins[1].cpi].name === m.name) return true;
+      if (m.name !== '<init>' || m.desc !== '(' + rec.map(c => c.desc).join('') + ')V' || ins.length !== 3 + 3 * rec.length) return false;
+      return rec.every((c, i) => { const [a, b, p] = ins.slice(2 + 3 * i); return a.op === 42 && b.op >= 21 && b.op <= 45 && p.op === 181 && cf.cp[p.cpi].name === c.name; });
+    };
     // methods
     const stats = { methods: 0, failed: 0, gotos: 0, lambdas: 0 };
     for (const m of cf.methods) {
       if (inlinedLambdas.has(m.name + m.desc) && opts.inlineLambdas !== false) { stats.lambdas++; continue; }
       if (isEnum && (m.name === 'values' || m.name === 'valueOf' || m.name === '$values') && (m.access & ACC.STATIC) && !opts.showSynthetic) { /* keep: still useful for analysis */ }
       stats.methods++;
-      const ml = body.length;
+      if (!opts.showSynthetic && implied(m)) continue;
+      if (part && part.anon && m.name === '<init>' && !part.rest) continue;
+      const ml = body.length, l0 = memberLines.length;
       memberLines.push({ line: ml, kind: 'method', name: m.name, desc: m.desc });
       annotationLines(m.attrs, simple).forEach(a => B(a));
       let header;
       const pd = parseMethodDesc(m.desc);
-      const isStatic = !!(m.access & ACC.STATIC);
+      const isCtor = m.name === '<init>', isStatic = !!(m.access & ACC.STATIC), enumCtor = isEnum && m.name === '<init>' && m.desc.startsWith('(Ljava/lang/String;I');
       let gsig = null;
-      if (m.attrs.Signature && typeof m.attrs.Signature === 'string') { try { gsig = sigParser(m.attrs.Signature, simple).method(); if (gsig.params.length !== pd.args.length) gsig = null; } catch (e) { gsig = null; } }
+      if (m.attrs.Signature && typeof m.attrs.Signature === 'string') { try { gsig = sigParser(m.attrs.Signature, simple).method(); if (enumCtor && gsig.params.length === pd.args.length - 2) gsig.params.unshift('String', 'int'); if (isCtor && mine && gsig.params.length === pd.args.length - 1) gsig.params.unshift(simple(mine)); if (gsig.params.length !== pd.args.length) gsig = null; } catch (e) { gsig = null; } }
       const lvt = (m.code && m.code.attrs.LocalVariableTable) || [];
-      const paramNames = [];
+      const paramNames = [], canon = rec && m.name === '<init>' && m.desc === '(' + rec.map(c => c.desc).join('') + ')V';
       let slot = isStatic ? 0 : 1;
-      const used = new Set();
+      const used = new Set(), slotBase = part && part.outer && !lvt.length ? part.outer.base : 0; if (slotBase) part.outer.names.forEach(n => used.add(n));
       pd.args.forEach((d, i) => {
         const e = lvt.find(v => v.index === slot && v.start === 0);
-        let n = e && validIdent(e.name) ? e.name : guessName(d, slot, simple);
+        let n = canon ? mapField(cf.name, rec[i].name, rec[i].desc) : e && validIdent(e.name) ? e.name : guessName(d, slot + slotBase, simple);
+        if (part && part.anon && m.name === '<init>') n = '\u0001' + i;
         while (used.has(n)) n += '_';
+        if (isCtor && mine && i === 0 && !(part && part.anon)) n = simple(mine) + '.this';
         used.add(n); paramNames.push(n); slot += cat(d);
       });
       let mmods = root.UClass.accessString(m.access & ~(isIface && !(m.access & ACC.STATIC) && !(m.access & ACC.PRIVATE) ? ACC.ABSTRACT | ACC.PUBLIC : 0), 'method');
@@ -282,41 +336,79 @@
         const pa = m.attrs.RuntimeVisibleParameterAnnotations || m.attrs.RuntimeInvisibleParameterAnnotations;
         const an = pa && pa[i] ? pa[i].map(a => fmtAnnotation(a, simple) + ' ').join('') : '';
         return an + t + ' ' + paramNames[i];
-      }).join(', ');
+      }).slice(enumCtor ? 2 : isCtor && mine ? 1 : 0).join(', ');
       const thr = m.attrs.Exceptions && m.attrs.Exceptions.length ? ' throws ' + m.attrs.Exceptions.map(simple).join(', ') : '';
       if (m.name === '<clinit>') header = 'static';
-      else if (m.name === '<init>') header = (mmods ? mmods + ' ' : '') + (gsig && gsig.tp ? gsig.tp + ' ' : '') + shortName.slice(shortName.lastIndexOf('$') + 1) + '(' + params + ')' + thr;
+      else if (m.name === '<init>') header = (mmods ? mmods + ' ' : '') + (gsig && gsig.tp ? gsig.tp + ' ' : '') + shortName + '(' + params + ')' + thr;
       else header = (mmods ? mmods + ' ' : '') + (gsig && gsig.tp ? gsig.tp + ' ' : '') + (gsig ? gsig.ret : tn(pd.ret)) + ' ' + mapMethod(cf.name, m.name, m.desc) + '(' + params + ')' + thr;
       if (!m.code) {
         let tail = ';';
         if (m.attrs.AnnotationDefault) tail = ' default ' + fmtElement(m.attrs.AnnotationDefault, simple) + ';';
         B(header + tail); B(''); continue;
       }
-      B(header + ' {');
+      const hl = body.length; B('');
       let lines2;
       try {
-        const r = decompileMethod(cf, m, paramNames, { simple, mapCls, mapField, mapMethod, opts, fieldDescs, decrypted, thisName: cf.name, lambdaBody: opts.inlineLambdas !== false ? lambdaBody : null });
+        const r = decompileMethod(cf, m, paramNames, { simple, mapCls, mapField, mapMethod, opts, fieldDescs, decrypted, thisName: cf.name, enumCtor, hoist, slotBase, avoid: !lvt.length && part && part.outer ? part.outer.names : null, anonBody: opts.inlineLambdas !== false ? anonBody : null, subst, up: part && part.up, outerOf, ownParams: isCtor && (!!mine || !!(part && part.anon)), lambdaBody: opts.inlineLambdas !== false ? lambdaBody : null });
         lines2 = r.lines; if (r.gotos) stats.gotos += r.gotos;
+        if (part && part.anon && m.name === '<init>') { lines2 = lines2.filter(l => !/^(super\(.*\);|[^="(]* = \u0001\d+;)$/.test(l)); header = ''; }
+        if (m.name === '<clinit>' && !lines2.length) { body.length = ml; memberLines.length = l0; continue; }
       } catch (e) {
         stats.failed++;
         lines2 = ['// Decompilation failed: ' + e.message, '// Bytecode:'].concat(bytecodeLines(cf, m).map(l => '//   ' + l));
       }
-      for (const l of lines2) B('    ' + l);
+      body[hl] = '    ' + (header ? header + ' {' : '{'); for (const l of lines2) B('    ' + l);
       B('}'); B('');
     }
+    const methodBody = body.splice(0), methodLines = memberLines.splice(0);
+    // enum constants
+    if (isEnum) {
+      const consts = cf.fields.filter(f => f.access & ACC.ENUM).map(f => mapField(cf.name, f.name, f.desc) + (enumArgs.get(f) || ''));
+      if (!consts.length && !constBody) { B(';'); B(''); }
+      if (consts.length) { consts.forEach((c, i) => (c + (i < consts.length - 1 ? ',' : ';')).split('\n').forEach(l => B(l))); B(''); }
+    }
+
+    // fields
+    for (const f of cf.fields) {
+      if (isEnum && (f.access & ACC.ENUM)) continue;
+      if (rec && !(f.access & ACC.STATIC)) continue;
+      if (enumDone && f.name === '$VALUES' && (f.access & ACC.SYNTHETIC)) continue;
+      if (subst && subst.has(f.name)) continue;
+      const fm = annotationLines(f.attrs, simple);
+      fm.forEach(a => B(a));
+      let t = tn(f.desc);
+      if (f.attrs.Signature && typeof f.attrs.Signature === 'string') { try { t = sigParser(f.attrs.Signature, simple).field(); } catch (e) {} }
+      const m = root.UClass.accessString(f.access, 'field');
+      let line = (m ? m + ' ' : '') + t + ' ' + mapField(cf.name, f.name, f.desc);
+      if (f.attrs.ConstantValue) { const c = cf.cp[f.attrs.ConstantValue]; if (c) line += ' = ' + printExpr(coerce(lit(c.tag === 8 ? c.v : c.v, c.tag === 8 ? STR : c.tag === 5 ? 'J' : c.tag === 4 ? 'F' : c.tag === 6 ? 'D' : 'I'), f.desc), { simple, mapField, mapMethod, thisName: cf.name }); }
+      if (f.access & ACC.SYNTHETIC) line += ' /* synthetic */';
+      memberLines.push({ line: body.length, kind: 'field', name: f.name, desc: f.desc });
+      const ini = initOf.get(f); (line + (ini ? ' = ' + ini[0] : '') + ';' + (ini ? ini[1] : '')).split('\n').forEach(l => B(l));
+    }
+    if (body.length && body[body.length - 1] !== '') B('');
+    const shift = body.length; for (const q of methodLines) { q.line += shift; memberLines.push(q); } for (const l of methodBody) body.push(l);
+
     while (body.length && body[body.length - 1] === '') body.pop();
+
+    if (opts.innerOf) {
+      const put = c => { const q = decompileClass(c, Object.assign({}, opts, { part: { imports, taken, inlined, kept, pkg: thisPkg } })); stats.methods += q.stats.methods; stats.failed += q.stats.failed; stats.gotos += q.stats.gotos; if (body.length && body[body.length - 1] !== '') B(''); for (const l of q.full) body.push('    ' + l); };
+      const inner = opts.innerOf(cf.name), later = inner.filter(c => /\$\d+$/.test(c.name) || ((c.attrs.InnerClasses || []).find(q => q.inner === c.name) || {}).name === null); for (const c of inner) if (!later.includes(c)) put(c);
+      for (let more = true; more;) { more = false; for (const c of later.splice(0)) { if (inlined.has(c.name) && !kept.has(c.name)) { later.push(c); continue; } put(c); more = true; } }
+    }
+    if (part) return { body, full: [...annLines, header0(head) + ' {', ...body, '}'], stats, decrypted };
 
     const res = [];
     if (pkg) res.push('package ' + pkg.replace(/\//g, '.') + ';', '');
     const imps = Array.from(imports).filter(i => i.replace(/\.[^.]*$/, '') !== pkg.replace(/\//g, '.')).sort();
     if (imps.length) { imps.forEach(i => res.push('import ' + i + ';')); res.push(''); }
+    if (opts.origin && thisName !== cf.name) res.push('// Compiled name: ' + cf.name.replace(/\//g, '.').replace(/[^\x20-\x7e]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')));
     annLines.forEach(a => res.push(a));
     const headerLine = res.length;
     res.push(head + ' {');
     const offset = res.length;
     for (const l of body) res.push(l);
     res.push('}');
-    return { text: res.join('\n'), members: memberLines.map(x => Object.assign(x, { line: x.line + offset })), headerLine, decrypted, stats };
+    return { text: res.join('\n'), members: memberLines.map(x => Object.assign(x, { line: x.line + offset })), headerLine, decrypted, stats, mappedName: thisName, inlined: [...inlined].filter(n => !kept.has(n)) };
   }
 
   const RESERVED = new Set('abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null var record yield'.split(' '));
@@ -330,7 +422,7 @@
       const t = d.slice(arr);
       if (P[t]) base = P[t] + 'Arr';
       else {
-        let n = t.slice(1, -1); n = n.slice(n.lastIndexOf('/') + 1); n = n.slice(n.lastIndexOf('$') + 1);
+        let n = t.slice(1, -1); n = (simple && simple(n)) || n; n = n.slice(Math.max(n.lastIndexOf('/'), n.lastIndexOf('.'), n.lastIndexOf('$')) + 1);
         if (!/^[A-Za-z]/.test(n) || n.length > 24) n = 'obj';
         base = n === 'String' ? 'str' : n.charAt(0).toLowerCase() + n.slice(1);
         if (arr) base += 's';
@@ -381,12 +473,12 @@
     const codeLen = code.code.length;
 
     // ---- exception table cleanup ----
-    let exc = code.exc.filter(e => idxOf.has(e.start) && idxOf.has(e.handler) && (e.end === codeLen || idxOf.has(e.end)) && !(e.handler >= e.start && e.handler < e.end) && e.start < e.end);
+    let exc = code.exc.map(e => e.handler > e.start && e.handler < e.end ? Object.assign({}, e, { end: e.handler }) : e).filter(e => idxOf.has(e.start) && idxOf.has(e.handler) && (e.end === codeLen || idxOf.has(e.end)) && !(e.handler >= e.start && e.handler < e.end) && e.start < e.end);
     // merge split ranges of the same handler/type
     exc.sort((a, b) => a.start - b.start || b.end - a.end);
     const merged = [];
     for (const e of exc) {
-      const prev = merged.find(p => p.handler === e.handler && p.type === e.type && e.start >= p.start && e.start <= p.end + 24 && !(p.handler >= p.end && p.handler <= e.start));
+      const prev = merged.find(p => p.handler === e.handler && p.type === e.type && e.start >= p.start && !(p.handler >= p.end && p.handler <= e.start));
       if (prev) prev.end = Math.max(prev.end, e.end); else merged.push(Object.assign({}, e));
     }
     exc = merged;
@@ -423,7 +515,7 @@
     // ---- locals naming ----
     const declared = new Set();
     const localNames = new Map(); // key slot|kind -> name
-    const usedNames = new Set(paramNames);
+    const usedNames = new Set(paramNames), slotBase = env.slotBase || 0; if (env.avoid) env.avoid.forEach(n => usedNames.add(n));
     if (!isStatic) usedNames.add('this');
     const paramSlots = new Map();
     { let s = isStatic ? 0 : 1; pd.args.forEach((d, i) => { paramSlots.set(s, { name: paramNames[i], desc: d }); declared.add(paramNames[i]); s += cat(d); }); }
@@ -434,19 +526,25 @@
     function localRef(slot, pc, jtHint) {
       if (!isStatic && slot === 0) return { k: 'this', jt: 'L' + env.thisName + ';' };
       const ps = paramSlots.get(slot);
+      if (ps && env.ownParams && (ps.desc[0] === 'L' || /^\u0001/.test(ps.name)) && (ps.name.endsWith('.this') || /^\u0001/.test(ps.name))) return { k: 'local', i: slot, name: ps.name, jt: ps.desc };
       const v = lvtEntry(slot, pc);
       if (v && validIdent(v.name)) {
         const gt = lvtt.find(t => t.index === slot && t.start === v.start);
-        return { k: 'local', i: slot, name: v.name, jt: v.desc, gdesc: gt ? gt.desc : null };
+        return { k: 'local', i: slot, name: v.name, jt: v.desc, gdesc: gt ? gt.desc : null, ldesc: v.desc };
       }
-      if (ps && (!jtHint || kindOf(ps.desc) === kindOf(jtHint))) return { k: 'local', i: slot, name: ps.name, jt: ps.desc };
+      if (ps && (!jtHint || kindOf(ps.desc) === kindOf(jtHint)) && !(kindOf(ps.desc) === 'a' && (webs || (webs = buildWebs()))(slot, pc, jtHint))) return { k: 'local', i: slot, name: ps.name, jt: ps.desc };
       const kind = kindOf(jtHint || OBJ);
+      if (kind === 'a') { // one variable per group of connected stores and loads, whatever types flow through it
+        const w = (webs || (webs = buildWebs()))(slot, pc, jtHint);
+        if (w) { if (jtHint && jtHint !== 'null') w.types.add(jtHint); return { k: 'local', i: slot, web: w, jt: jtHint || webType(w), get name() { return webName(w); } }; }
+      }
+      if (kind === 'i') { const w = (webs || (webs = buildWebs()))(slot, pc, jtHint); if (w) { w.int = true; return { k: 'local', i: slot, web: w, jt: jtHint || 'I', get name() { return webName(w); } }; } }
       if (kind === 'a' && !jtHint && lastRef.has(slot)) { const lr = lastRef.get(slot); return { k: 'local', i: slot, name: lr.name, jt: lr.jt }; }
       const key = slot + '|' + (kind === 'a' ? (jtHint || OBJ) : kind);
       let n = localNames.get(key);
       if (!n) {
-        n = guessName(jtHint && jtHint !== OBJ ? jtHint : (kind === 'a' ? OBJ : kind.toUpperCase()), slot, env.simple);
-        if (kind === 'a' && (!jtHint || jtHint === OBJ)) n = 'var' + slot;
+        n = guessName(jtHint && jtHint !== OBJ ? jtHint : (kind === 'a' ? OBJ : kind.toUpperCase()), slot + slotBase, env.simple);
+        if (kind === 'a' && (!jtHint || jtHint === OBJ)) n = 'var' + (slot + slotBase);
         while (usedNames.has(n)) n += '_';
         usedNames.add(n); localNames.set(key, n);
       }
@@ -454,6 +552,32 @@
       return { k: 'local', i: slot, name: n, jt: jtHint || OBJ };
     }
     const lastRef = new Map();
+    let webs = null;
+    function webType(w) { if (w.int) return w.kind || 'I'; let t = null; for (const x of w.types) t = t === null ? plainType(x) : commonType(t, plainType(x), env.opts.supersOf); return t || OBJ; }
+    /** A variable cannot be declared with the type of an anonymous class. */
+    function plainType(t) { if (!/\$\d+;$/.test(t) || !env.anonBody || !env.opts.classOf) return t; const a = env.opts.classOf(t.slice(1, -1)); return a ? 'L' + (a.interfaces[0] || a.superName) + ';' : t; }
+    function webName(w) {
+      if (w.name) return w.name; const t = webType(w), key = w.slot + '|' + t; let n = localNames.get(key);
+      if (!n) { n = t === OBJ ? 'var' + (w.slot + slotBase) : guessName(t, w.slot + slotBase, env.simple); while (usedNames.has(n)) n += '_'; usedNames.add(n); localNames.set(key, n); }
+      return w.name = n;
+    }
+    /** Def-use webs for reference locals. Returns (slot, pc, isStore) -> web, or null for a parameter's own value. */
+    function buildWebs() {
+      const isL = op => op === 25 || (op >= 42 && op <= 45) || op === 21 || (op >= 26 && op <= 29) || op === 132, isS = op => op === 58 || (op >= 75 && op <= 78) || op === 54 || (op >= 59 && op <= 62), slots = new Set(); for (const x of insns) if (isS(x.op)) slots.add(x.idx);
+      const par = new Map(), top = k => { let q = k; while (par.has(q)) q = par.get(q); while (par.has(k)) { const n = par.get(k); if (n !== q) par.set(k, q); k = n; } return q; }, join = (a, b) => { a = top(a); b = top(b); if (a !== b) par.set(b, a); }, at = new Map(), cover = blocks.map(b => exc.filter(e => e.start < b.end && e.end > b.start));
+      for (const sl of slots) {
+        const use = new Uint8Array(blocks.length), def = new Uint8Array(blocks.length), live = new Uint8Array(blocks.length), ix = new Map(blocks.map((b, i) => [b.start, i]));
+        blocks.forEach((b, i) => { for (let k = b.i0; k < b.i1; k++) { const x = insns[k]; if (x.idx !== sl) continue; if (isL(x.op)) { if (!def[i]) use[i] = 1; } else if (x.op !== 169) def[i] = 1; } });
+        for (let ch = true; ch;) { ch = false; for (let i = blocks.length - 1; i >= 0; i--) { if (live[i]) continue; if (use[i] || (!def[i] && blocks[i].succ.some(s => live[ix.get(s)])) || cover[i].some(e => live[ix.get(e.handler)])) { live[i] = 1; ch = true; } } }
+        blocks.forEach((b, i) => {
+          const inn = 'i' + sl + '.' + i; let cur = inn; const defs = [];
+          for (let k = b.i0; k < b.i1; k++) { const x = insns[k]; if (x.idx !== sl) continue; if (isS(x.op)) { cur = 'd' + sl + '.' + x.pc; defs.push(cur); at.set(sl + '.' + x.pc, cur); } else if (isL(x.op)) at.set(sl + '.' + x.pc, cur); }
+          for (const s of b.succ) if (live[ix.get(s)]) join('i' + sl + '.' + ix.get(s), cur); for (const e of cover[i]) { const h = ix.get(e.handler); if (live[h]) { if (live[i]) join('i' + sl + '.' + h, inn); for (const d of defs) join('i' + sl + '.' + h, d); } }
+        });
+      }
+      const made = new Map(), entry = new Map(); for (const sl of slots) if (paramSlots.has(sl) || (!isStatic && sl === 0)) entry.set(top('i' + sl + '.0'), sl);
+      return (sl, pc, store) => { let k = at.get(sl + '.' + pc); if (!k && store) { const i = insns.findIndex(x => x.pc === pc); const q = i > 0 && insns[i - 1]; if (q && isS(q.op) && q.idx === sl) k = at.get(sl + '.' + q.pc); } if (!k) return null; const t = top(k); if (entry.has(t)) return null; let w = made.get(t); if (!w) made.set(t, w = { slot: sl, types: new Set(), name: null, vals: [] }); return w; };
+    }
     function kindOf(d) { if (!d) return 'a'; const c = d[0]; return c === 'L' || c === '[' ? 'a' : (c === 'Z' || c === 'B' || c === 'C' || c === 'S' || c === 'I') ? 'i' : c.toLowerCase(); }
 
     // ---- synthetic stack variables (union-find over merge points) ----
@@ -475,7 +599,18 @@
       const d = entryDepth.get(s);
       let stack;
       if (d === -1) { const ts = Array.from(handlerTypes.get(s) || []); stack = [{ k: 'caught', jt: 'L' + (ts.length === 1 ? ts[0] : 'java/lang/Throwable') + ';', types: ts }]; b.handler = true; b.catchTypes = ts; }
-      else { stack = []; for (let i = 0; i < d; i++) stack.push(stk(s, i, stkTypes.get(s + ':' + i))); }
+      else {
+        stack = []; const from = b.preds.map(p => blockAt.get(p)), all = from.every(p => p && visited.has(p.start) && p.exitStack), done = from.filter(p => p && p !== b && visited.has(p.start) && p.exitStack), twin = new Map();
+        for (let i = 0; i < d; i++) {
+          const vs = done.map(p => p.exitStack[i]), v0 = vs[0];
+          if (v0 && halfBuilt(v0) && all && vs.every(v => v && v.k === v0.k && v.origin === v0.origin && (v.k === 'lit' ? v.v === v0.v && v.jt === v0.jt : v.k === 'uninit' || v.k === 'this' || (v.init.length === v0.init.length && v.init.every((q, k) => q === v0.init[k]))))) {
+            if (!twin.has(v0)) twin.set(v0, v0.k !== 'newarr' ? Object.assign({}, v0) : Object.assign({}, v0, { init: v0.init.slice() })); stack.push(twin.get(v0)); continue;
+          }
+          done.forEach((p, k) => { if (vs[k] && halfBuilt(vs[k]) && !(p.sent || (p.sent = new Set())).has(i)) { p.sent.add(i); p.stmts.push({ k: 'assign', target: stk(s, i, vs[k].jt), v: vs[k], synth: true }); } });
+          stack.push(stk(s, i, stkTypes.get(s + ':' + i)));
+        }
+        for (const p of done) if (p.sent) { let k = p.stmts.length; while (k && p.stmts[k - 1].synth && p.stmts[k - 1].target.k === 'stk') k--; const tail = p.stmts.splice(k).sort((x, y) => x.target.i - y.target.i); for (const q of tail) p.stmts.push(q); } // in the order they were pushed
+      }
       execBlock(b, stack);
       const exitDepth = b.exitStack.length;
       if (exitDepth && b.succ.length) {
@@ -485,6 +620,7 @@
           stkTypes.set(g + ':' + i, e.jt || OBJ);
           for (const sc of b.succ) stkTypes.set(sc + ':' + i, e.jt || OBJ);
           if (e.k === 'stk' && find(e.blk) === find(g) && e.i === i) return;
+          if (halfBuilt(e) && b.succ.every(q => !visited.has(q) && !handlerTypes.has(q))) return; // the successor decides
           b.stmts.push({ k: 'assign', target: stk(g, i, e.jt), v: e, synth: true });
         });
       }
@@ -496,6 +632,7 @@
       // conditions are evaluated from expressions captured before the spill.
     }
 
+    function halfBuilt(e) { return e.k === 'uninit' || e.k === 'lit' || e.k === 'this' || (e.k === 'newarr' && e.building && !!e.init); }
     function execBlock(b, stack) {
       const S = b.stmts;
       const pop = () => { if (!stack.length) return { k: 'raw', s: '/* stack underflow */', jt: OBJ }; return stack.pop(); };
@@ -533,7 +670,7 @@
         if (op >= 18 && op <= 20) {
           const c = cp[x.cpi];
           if (!c) push({ k: 'raw', s: '/* bad ldc */' });
-          else if (c.tag === 8) push(lit(c.v, STR));
+          else if (c.tag === 8) push(c.note ? markDecrypted(c.v, c.note) : lit(c.v, STR));
           else if (c.tag === 3) push(lit(c.v, 'I'));
           else if (c.tag === 4) push(lit(c.v, 'F'));
           else if (c.tag === 5) push(lit(c.v, 'J'));
@@ -562,13 +699,13 @@
           if (base === 4) jt = v.jt && v.jt !== 'null' ? v.jt : OBJ;
           if (v.k === 'caught') jt = v.jt;
           const target = localRef(x.idx, pcNext, jt);
-          if (base === 0 && v.jt === 'Z' && !(target.jt && target.jt !== 'I')) target.jt = 'Z';
+          if (base === 0 && target.web) target.web.vals.push(v); else if (base === 0 && v.jt === 'Z' && !(target.jt && target.jt !== 'I')) target.jt = 'Z';
           const value = coerce(v, target.jt);
           if (v.k === 'caught') { emit({ k: 'assign', target, v: value, caught: true }); continue; }
           const st = { k: 'assign', target, v: value };
           emit(st);
           // a dup'd value still on the stack now equals the local
-          for (let k = 0; k < stack.length; k++) if (stack[k] === v) stack[k] = Object.assign({}, target);
+          for (let k = 0; k < stack.length; k++) if (stack[k] === v) stack[k] = Object.create(Object.prototype, Object.getOwnPropertyDescriptors(target)); // a copy that keeps the lazy name
           continue;
         }
         if (op >= 79 && op <= 86) {
@@ -580,7 +717,8 @@
           continue;
         }
         switch (op) {
-          case 87: { const v = pop(); if (!isPure(v) || v.k === 'call') emit({ k: 'expr', e: v }); else if (v.k === 'caught') emit({ k: 'expr', e: v, caughtPop: true }); continue; }
+          case 87: { const v = pop(); if (v.k === 'call' && stack.length) { const top = stack[stack.length - 1]; if ((v.owner === 'java/util/Objects' && v.name === 'requireNonNull' && v.args.length === 1 && v.args[0] === top) || (v.name === 'getClass' && v.obj === top && !v.args.length)) continue; } // null check the compiler adds
+            if (!isPure(v) || v.k === 'call') emit({ k: 'expr', e: v }); else if (v.k === 'caught') emit({ k: 'expr', e: v, caughtPop: true }); continue; }
           case 88: { const v = pop(); if (cat(v.jt) === 1) { const w = pop(); if (!isPure(w)) emit({ k: 'expr', e: w }); } if (!isPure(v)) emit({ k: 'expr', e: v }); continue; }
           case 89: { const v = pop(); push(v); push(v); continue; }
           case 90: { const a = pop(), b2 = pop(); push(a); push(b2); push(a); continue; }
@@ -601,7 +739,7 @@
           push(foldBin(sh, a, b2, a.jt === 'Z' && b2.jt === 'Z' ? 'Z' : jt)); continue;
         }
         if (op === 132) {
-          const ref = localRef(x.idx, x.pc, 'I');
+          const ref = localRef(x.idx, x.pc, 'I'); if (ref.web) ref.web.arith = true;
           // i++ used as a value: load immediately followed by iinc
           const top = stack[stack.length - 1];
           if (top && top.k === 'local' && top.i === x.idx) { stack[stack.length - 1] = { k: 'postinc', target: ref, delta: x.inc, jt: 'I' }; continue; }
@@ -655,15 +793,15 @@
           if (r.name === '<init>' && obj) {
             if (obj.k === 'uninit') {
               const inStack = stack.includes(obj);
-              obj.k = 'new'; obj.args = args; obj.desc = r.desc; obj.owner = r.owner; obj.jt = 'L' + obj.cls + ';';
-              const folded = foldNew(obj);
+              const made = { k: 'new', cls: obj.cls, args, desc: r.desc, owner: r.owner, jt: 'L' + obj.cls + ';' };
+              const folded = foldNew(made);
               if (folded !== obj) { for (let k = 0; k < stack.length; k++) if (stack[k] === obj) stack[k] = folded; }
               if (!inStack) emit({ k: 'expr', e: folded });
               continue;
             }
             // super(...) / this(...)
             const kind = r.owner === env.thisName ? 'this' : 'super';
-            if (!(kind === 'super' && args.length === 0) && m.name === '<init>' && obj.k === 'this') emit({ k: 'expr', e: { k: 'ctorcall', kind, args, desc: r.desc } });
+            if (!(kind === 'super' && args.length === 0) && m.name === '<init>' && obj.k === 'this') emit({ k: 'expr', e: { k: 'ctorcall', kind, args, owner: r.owner, desc: r.desc } });
             else if (obj.k !== 'this') emit({ k: 'expr', e: { k: 'call', obj, owner: r.owner, name: r.name, desc: r.desc, args, jt: 'V' } });
             continue;
           }
@@ -678,10 +816,10 @@
           for (let k = md.args.length - 1; k >= 0; k--) args[k] = pop();
           push(foldIndy(indyExpr(cf, r, args, md), m)); continue;
         }
-        if (op === 187) { push({ k: 'uninit', cls: cp[x.cpi].name, jt: 'L' + cp[x.cpi].name + ';' }); continue; }
+        if (op === 187) { push({ k: 'uninit', origin: x.pc, cls: cp[x.cpi].name, jt: 'L' + cp[x.cpi].name + ';' }); continue; }
         if (op === 188 || op === 189) {
           const size = pop(); const et = op === 188 ? x.atype : (cp[x.cpi].name[0] === '[' ? cp[x.cpi].name : 'L' + cp[x.cpi].name + ';');
-          const e = { k: 'newarr', et, dims: [size], jt: '[' + et };
+          const e = { k: 'newarr', origin: x.pc, et, dims: [size], jt: '[' + et };
           if (size.k === 'lit' && typeof size.v === 'number' && size.v <= 65536) { e.init = []; e.building = true; e.size = size.v; }
           push(e); continue;
         }
@@ -696,13 +834,10 @@
         if (x.invalid) { emit({ k: 'comment', s: 'invalid opcode 0x' + op.toString(16) + ' at ' + x.pc }); b.term = { t: 'throw' }; break; }
       }
       // finalize
-      for (const e of stack) if (e.k === 'newarr') finalizeArr(e);
       if (!b.term) b.term = b.end < codeLen ? { t: 'fall', target: b.end } : { t: 'ret' };
       b.exitStack = b.term.t === 'ret' || b.term.t === 'throw' ? [] : stack.slice();
-      b.exitStack.forEach(finalizeArr);
     }
     function isBoolish(e) { return e.k === 'inst' || e.k === 'cond' || e.k === 'not' || e.k === 'and' || e.k === 'or' || (e.k === 'lit' && typeof e.v === 'boolean'); }
-    function finalizeArr(e) { if (e && e.k === 'newarr' && e.building) e.building = false; }
     function incExpr(ref, inc) {
       if (inc === 1) return { k: 'postinc', target: ref, delta: 1, jt: 'I', stmt: true };
       if (inc === -1) return { k: 'postinc', target: ref, delta: -1, jt: 'I', stmt: true };
@@ -849,29 +984,48 @@
 
     // ---------------- short-circuit condition merging ----------------
     const reach = new Set(visited);
-    {
-      let changed = true; let rounds = 0;
-      while (changed && rounds++ < 500) {
+    if (!webs && insns.length) webs = buildWebs(); // needs the original blocks
+    condense();
+    function condense() {
+      const edge = pc => exc.some(e => e.start === pc || e.end === pc || e.handler === pc), only = (Y, X) => Y.preds.length === 1 && Y.preds[0] === X.start && reach.has(Y.start) && !Y.handler && !edge(Y.start);
+      const copies = Y => Y.stmts.every(q => q.k === 'assign' && q.synth && q.target.k === 'stk' && q.v.k === 'stk'), alike = (a, b) => a.length === b.length && a.every((q, k) => sameRef(q.target, b[k].target) && sameExpr(q.v, b[k].v));
+      const synths = Y => Y.stmts.length > 0 && Y.stmts.every(q => q.k === 'assign' && q.target.k === 'stk' && q.synth), to = Y => Y.term.t === 'fall' ? Y.end : Y.term.t === 'goto' ? Y.term.target : -1;
+      const settle = () => { // put temporaries that are used once where they are used
+        const list = []; for (const b of blocks) { if (!reach.has(b.start)) continue; b.stmts = b.stmts.filter(q => !(q.k === 'assign' && q.target.k === 'stk' && q.v.k === 'stk' && q.v.name === q.target.name)); const t = b.term, tail = !t ? null : t.t === 'if' ? { k: 'if', c: t.cond, then: [], els: null } : t.t === 'switch' ? { k: 'switch', e: t.e, cases: [] } : null; list.push({ k: 'block', body: tail ? b.stmts.concat([tail]) : b.stmts.slice(), b, tail }); }
+        inlineSynthetic(list); for (const q of list) { q.b.stmts = q.tail ? q.body.slice(0, -1) : q.body; if (q.tail && q.tail.k === 'if') q.b.term.cond = q.tail.c; else if (q.tail) q.b.term.e = q.tail.e; }
+      };
+      const swallow = (X, ys, term) => { // X takes over the blocks that follow it directly
+        const last = ys[ys.length - 1], gone = new Set(ys.map(y => y.start)); X.end = last.end; X.i1 = last.i1; X.term = term; X.exitStack = last.exitStack;
+        for (const y of ys) { reach.delete(y.start); blockAt.delete(y.start); blocks.splice(blocks.indexOf(y), 1); }
+        X.succ = term.t === 'if' ? Array.from(new Set([X.end, term.target])) : term.t === 'fall' ? [X.end] : term.t === 'goto' ? [term.target] : X.succ;
+        for (const b of blocks) if (b.preds.some(p => gone.has(p))) b.preds = b.preds.filter(p => !gone.has(p)); for (const sc of X.succ) { const q = blockAt.get(sc); if (q && !q.preds.includes(X.start)) q.preds.push(X.start); }
+      };
+      const stacky = blocks.some(b => reach.has(b.start) && b.exitStack && b.exitStack.length); if (stacky) settle();
+      for (let changed = true, rounds = 0; changed && rounds++ < 2000;) {
         changed = false;
         for (const X of blocks) {
-          if (!reach.has(X.start) || !X.term || X.term.t !== 'if' || X.exitStack.length) continue;
-          const Y = blockAt.get(X.end);
-          if (!Y || !reach.has(Y.start) || Y.handler || Y.stmts.length || !Y.term || Y.term.t !== 'if' || Y.exitStack.length) continue;
-          if (Y.preds.length !== 1 || Y.preds[0] !== X.start) continue;
-          if (exc.some(e => e.start === Y.start || e.end === Y.start || e.handler === Y.start)) continue;
-          const T = X.term.target, T2 = Y.term.target, Z = Y.end;
-          let nc = null, nt = null;
-          if (T2 === T) { nc = { k: 'or', a: X.term.cond, b: Y.term.cond, jt: 'Z' }; nt = T; }
-          else if (Z === T) { nc = { k: 'and', a: neg(X.term.cond), b: Y.term.cond, jt: 'Z' }; nt = T2; }
-          if (!nc) continue;
-          X.term = { t: 'if', cond: nc, target: nt };
-          X.end = Y.end; X.i1 = Y.i1;
-          X.succ = Array.from(new Set([X.end, nt]));
-          reach.delete(Y.start); blockAt.delete(Y.start); blockAt.set(X.start, X);
-          for (const sc of Y.succ) { const sb = blockAt.get(sc); if (sb) sb.preds = sb.preds.filter(p => p !== Y.start); }
-          for (const sc of X.succ) { const sb = blockAt.get(sc); if (sb && !sb.preds.includes(X.start)) sb.preds.push(X.start); }
-          const ix = blocks.indexOf(Y); if (ix >= 0) blocks.splice(ix, 1);
-          changed = true; break;
+          if (!reach.has(X.start) || !X.term || X.term.t !== 'if') continue; const T = X.term.target, Y = blockAt.get(X.end); if (!Y || !Y.term || T <= X.start || !only(Y, X)) { if (!Y || !Y.term || !only(Y, X) || !copies(Y) || Y.term.t !== 'if') continue; }
+          if (Y.term.t === 'if' && copies(Y)) { // a || b, a && b
+            const T2 = Y.term.target; let cond = null, target = null;
+            if (T2 === T) { cond = { k: 'or', a: X.term.cond, b: Y.term.cond, jt: 'Z' }; target = T; } else if (Y.end === T) { cond = { k: 'and', a: neg(X.term.cond), b: Y.term.cond, jt: 'Z' }; target = T2; }
+            if (cond && Y.stmts.length) cond = null;
+            if (cond) { swallow(X, [Y], { t: 'if', cond, target }); changed = true; break; }
+            // (c ? a : b) used as a condition
+            const hop = blockAt.get(Y.end), F = blockAt.get(T); let no = Y.end, mid = [];
+            if (hop && hop !== F && only(hop, Y) && !hop.stmts.length && hop.term && hop.term.t === 'goto' && hop.end === T) { no = hop.term.target; mid = [hop]; }
+            if (F && only(F, X) && alike(F.stmts, Y.stmts) && F.term && F.term.t === 'if' && (mid.length || Y.end === T) && mid.length) {
+              const A = F.term.target, B = F.end, same = T2 === A && no === B; if (same || (T2 === B && no === A)) { X.stmts = X.stmts.concat(Y.stmts); swallow(X, [Y, ...mid, F], { t: 'if', cond: { k: 'tern', c: neg(X.term.cond), a: same ? Y.term.cond : neg(Y.term.cond), b: F.term.cond, jt: 'Z' }, target: A }); changed = true; break; }
+            }
+          }
+          const F = blockAt.get(T); // c ? a : b as a value
+          if (!F || F === Y || Y.end !== F.start || !F.term || !only(F, X) || !synths(Y) || !synths(F) || to(Y) < 0 || to(Y) !== to(F) || Y.stmts.length !== F.stmts.length || !Y.stmts.every((q, k) => sameRef(q.target, F.stmts[k].target))) continue;
+          const diff = Y.stmts.filter((q, k) => !sameExpr(q.v, F.stmts[k].v)).length; if (diff > 1 && !isPure(X.term.cond)) continue;
+          const J = blockAt.get(to(Y)), c = neg(X.term.cond); if (!J) continue;
+          const vals = Y.stmts.map((q, k) => ({ k: 'assign', target: q.target, v: sameExpr(q.v, F.stmts[k].v) ? q.v : makeTern(c, q.v, F.stmts[k].v), synth: true })); X.stmts = X.stmts.concat(vals);
+          const join = J.start === F.end && J.preds.every(p => p === Y.start || p === F.start) && !J.handler && !edge(J.start) && J.term;
+          if (join) { X.stmts = X.stmts.concat(J.stmts); const st = J.succ; swallow(X, [Y, F, J], J.term); X.succ = st.slice(); for (const sc of st) { const q = blockAt.get(sc); if (q && !q.preds.includes(X.start)) q.preds.push(X.start); } }
+          else swallow(X, [Y, F], F.end === J.start ? { t: 'fall' } : { t: 'goto', target: J.start });
+          settle(); changed = true; break;
         }
       }
     }
@@ -895,12 +1049,14 @@
       for (const b of blocks) if (b.start >= pc && b.start < to && reach.has(b.start) && !emitted.has(b.start)) return b;
       return null;
     }
-    function jumpTo(target, ctx) {
+    function jumpTo(target, ctx, hops) {
       for (let k = ctx.brk.length - 1; k >= 0; k--) {
         const L = ctx.brk[k];
         if (L.kind === 'loop' && target === L.head) { const lab = k === lastLoopIdx(ctx) ? null : L.label; if (lab) { L.labelUsed = true; } return { k: 'continue', label: lab }; }
         if (target === L.exit) { const lab = k === ctx.brk.length - 1 ? null : L.label; if (lab) L.labelUsed = true; return { k: 'break', label: lab }; }
       }
+      const via = blockAt.get(target); // a block that only jumps on: go where it goes
+      if (via && reach.has(target) && !via.stmts.length && via.term && via.term.t === 'goto' && via.term.target > target && (hops || 0) < 8) return jumpTo(via.term.target, ctx, (hops || 0) + 1);
       labelsNeeded.add(target);
       return { k: 'goto', pc: target };
     }
@@ -933,7 +1089,7 @@
         }
         if (t.t === 'goto') {
           pc = b.end;
-          if ((t.target === to || t.target === ctx.follow) && b.end >= to) continue;
+          if (b.end >= to && (t.target === ctx.follow || (t.target === to && ctx.follow == null))) continue;
           if (t.target === b.end && !isControlTarget(t.target, ctx)) continue;
           // forward goto over a block that is the head of a loop (javac-old / ecj "while" layout)
           outS.push(jumpTo(t.target, ctx)); continue;
@@ -953,7 +1109,7 @@
         outS.push({ k: 'if', c: cond, then: [jumpTo(T, ctx)], els: null });
         return F;
       }
-      if (T <= b.start || T > to && T !== ctx.follow) {
+      if (T <= b.start || T > to && T !== ctx.follow || T === to && ctx.follow != null && ctx.follow !== to) {
         outS.push({ k: 'if', c: cond, then: [jumpTo(T, ctx)], els: null });
         return F;
       }
@@ -961,7 +1117,7 @@
       // else detection
       let L = null;
       for (const x of blocks) if (x.start >= F && x.start < thenEnd && reach.has(x.start) && !emitted.has(x.start)) L = x;
-      if (L && L.end === thenEnd && L.term.t === 'goto' && L.term.target > thenEnd && !isControlTarget(L.term.target, ctx) && (L.term.target <= to || L.term.target === ctx.follow)) {
+      if (L && L.end === thenEnd && L.term.t === 'goto' && L.term.target > thenEnd && !isControlTarget(L.term.target, ctx) && (L.term.target <= to || L.term.target === ctx.follow) && !blocks.some(x => x.start >= F && x.start < thenEnd && reach.has(x.start) && x.succ.includes(thenEnd))) { // an else only if nothing in the first branch runs on into it
         const E = L.term.target; const elseEnd = Math.min(E, to);
         const sub = Object.assign({}, ctx, { follow: E });
         const thenS = emitRange(F, thenEnd, sub);
@@ -1065,23 +1221,35 @@
     function emitSwitch(b, to, ctx, outS) {
       const t = b.term;
       const targets = Array.from(new Set([t.def, ...t.cases.map(c => c.target)])).sort((a, c) => a - c);
-      const maxT = targets[targets.length - 1];
-      let exit = Infinity;
+      const inside = targets.filter(x => x > b.start && x <= to), maxT = inside.length ? inside[inside.length - 1] : b.end;
+      let exit = Infinity; const outs = [];
+      // jumps written before the last target decide where the switch ends; later ones may belong to the code after it
+      const early = new Set(); for (const x of blocks) if (x.start >= b.end && x.start < maxT && reach.has(x.start) && x.term && x.term.t === 'goto' && x.term.target >= maxT && !isControlTarget(x.term.target, ctx)) early.add(x);
       for (const x of blocks) {
         if (x.start < b.end || x.start >= to || !reach.has(x.start)) continue;
-        if (x.term && x.term.t === 'goto' && x.term.target >= maxT && x.term.target > b.start && !isControlTarget(x.term.target, ctx)) { if (x.start < x.term.target) exit = Math.min(exit, x.term.target); }
+        if (x.start < maxT ? !early.has(x) : early.size || t.def === maxT) { if (x.term && x.term.t === 'goto' && x.term.target > x.start) outs.push(x.term.target); continue; }
+        if (x.term && x.term.t === 'goto' && x.term.target >= maxT && x.term.target > b.start && !isControlTarget(x.term.target, ctx)) { if (x.start < x.term.target) { exit = Math.min(exit, x.term.target); outs.push(x.term.target); } }
       }
       if (exit === Infinity || exit > to) exit = t.def === maxT ? t.def : to;
       if (exit < maxT) exit = maxT;
+      for (let n = 0; n < 50; n++) { // a try that starts in a case has its handlers in that case too
+        let h = -1; for (const g of tryGroups) if (g.start >= b.end && g.start < exit && !doneTry.has(g)) for (const q of g.handlers) if (q.pc >= exit && q.pc < to) h = Math.max(h, q.pc);
+        if (h < 0) break; const next = outs.filter(o => o > h && o <= to); exit = next.length ? Math.min(...next) : to;
+      }
       const S = { kind: 'switch', exit, label: 'switch' + b.start, labelUsed: false };
       const sub = { follow: exit, brk: ctx.brk.concat([S]), loopHeads: ctx.loopHeads };
       const cases = [];
-      const bodyTargets = targets.filter(x => x < exit || (x === exit && false));
+      const bodyTargets = targets.filter(x => x > b.start && x < Math.min(exit, to));
       for (let k = 0; k < bodyTargets.length; k++) {
         const s = bodyTargets[k]; const e = k + 1 < bodyTargets.length ? bodyTargets[k + 1] : exit;
         const keys = t.def === s ? [] : t.cases.filter(c => c.target === s).map(c => c.key);
         const body = emitRange(s, Math.min(e, to), Object.assign({}, sub, { follow: e }));
         cases.push({ keys, def: t.def === s, body });
+      }
+      for (const s of targets) if (!bodyTargets.includes(s)) { // cases that only leave the switch
+        const def = t.def === s; if (def && s === exit) continue;
+        if (cases.length && !ending(cases[cases.length - 1].body)) cases[cases.length - 1].body.push(jumpTo(exit, sub));
+        cases.push({ keys: def ? [] : t.cases.filter(c => c.target === s).map(c => c.key), def, body: [jumpTo(s, sub)] });
       }
       outS.push({ k: 'switch', e: t.e, cases, labelObj: S });
       return Math.min(exit, to);
@@ -1105,7 +1273,8 @@
       let lastEnd = after;
       if (lastEnd == null) {
         // handler ends: look for a goto out of each handler
-        for (const h of hs) for (const x of blocks) if (x.start >= h.pc && x.start < to && reach.has(x.start) && x.term && x.term.t === 'goto' && x.term.target > x.start) { if (lastEnd == null || x.term.target < lastEnd) lastEnd = x.term.target; break; }
+        for (const h of hs) { const own = new Set([h.pc]), q = [h.pc]; while (q.length) { const x = blockAt.get(q.pop()); if (x) for (const n of x.succ) if (!own.has(n)) { own.add(n); q.push(n); } }
+          for (const x of blocks) if (own.has(x.start) && x.start >= h.pc && x.start < to && reach.has(x.start) && x.term && x.term.t === 'goto' && x.term.target > x.start) { if (lastEnd == null || x.term.target < lastEnd) lastEnd = x.term.target; break; } }
       }
       if (lastEnd == null) {
         // reachability extent of the last handler
@@ -1113,20 +1282,23 @@
         while (q.length) { const s = q.pop(); const x = blockAt.get(s); if (!x) continue; mx = Math.max(mx, x.end); for (const n of x.succ) if (n > hp && n < to && !seen.has(n)) { seen.add(n); q.push(n); } }
         lastEnd = mx;
       }
+      for (let n = 0; n < 50; n++) { // a try inside a handler keeps its own handlers inside too
+        let hp = -1; for (const o of tryGroups) if (o !== g && !doneTry.has(o) && o.start >= firstH && o.start < lastEnd) for (const q of o.handlers) if (q.pc >= lastEnd && q.pc < to) hp = Math.max(hp, q.pc);
+        if (hp < 0) break; let next = to; for (const x of blocks) if (x.start >= firstH && x.start < to && reach.has(x.start) && x.term && x.term.t === 'goto' && x.term.target > hp && x.term.target > x.start && x.term.target < next && x.start <= next) next = x.term.target;
+        lastEnd = next;
+      }
       lastEnd = Math.min(lastEnd, to);
-      const follow = after != null ? after : lastEnd;
+      const follow = after == null ? lastEnd : after === lastEnd || after === ctx.follow ? after : -1; // -1: leaving needs a real jump, because other code comes next
       const sub = Object.assign({}, ctx, { follow });
-      const body = emitRange(g.start, g.end, sub);
-      // blocks between try end and first handler (e.g. the jump over handlers)
-      if (tb && after != null && !tb.stmts.length && tb.term.t === 'goto') emitted.add(tb.start);
-      const between = emitRange(g.end, firstH, sub);
-      body.push(...between.filter(s => !(s.k === 'goto' && s.pc === follow)));
+      // the compiler's closing code sits between the protected range and the first handler: one region
+      const body = emitRange(g.start, firstH <= to ? firstH : g.end, sub);
       const catches = [];
       hs.forEach((h, i) => {
         const hend = Math.min(hEnds[i] != null ? hEnds[i] : lastEnd, to);
         let hb = emitRange(h.pc, Math.max(hend, h.pc), sub);
+        if (hend <= h.pc) hb = [jumpTo(h.pc, sub)]; // the handler sits outside this region
         let v = 'ex';
-        if (hb[0] && hb[0].k === 'assign' && hb[0].caught) { v = hb[0].target.name; declared.add(v); hb = hb.slice(1); }
+        if (hb[0] && hb[0].k === 'assign' && hb[0].caught) { v = hb[0].target.name; hb = hb.slice(1); }
         else if (hb[0] && hb[0].k === 'expr' && hb[0].caughtPop) { v = 'ignored'; hb = hb.slice(1); }
         catches.push({ types: h.types.map(x => x || null), v, body: hb });
       });
@@ -1174,25 +1346,37 @@
     stmts = simplifyList(stmts);
     // drop trailing "return;" of void method
     if (pd.ret === 'V' && stmts.length && stmts[stmts.length - 1].k === 'ret' && !stmts[stmts.length - 1].e) stmts.pop();
-    if (m.name === '<init>' || m.name === '<clinit>') { /* nothing */ }
+    if (m.name === '<init>') { const at = stmts.findIndex(q => q.k === 'expr' && q.e.k === 'ctorcall'); if (at > 0 && stmts.slice(0, at).every(q => q.k === 'assign' && q.target.k === 'field' && q.target.obj && q.target.obj.k === 'this' && q.v.k === 'local')) stmts.unshift(stmts.splice(at, 1)[0]); }
+    if (env.ownParams && env.subst) stmts = stmts.filter(q => !(q.k === 'assign' && q.target.k === 'field' && q.target.obj && q.target.obj.k === 'this' && env.subst.has(q.target.name) && q.v.k === 'local'));
+    if (env.enumCtor) stmts = stmts.filter(s => { // name and ordinal are passed behind the scenes
+      const c = s.k === 'expr' && s.e.k === 'ctorcall' ? s.e : null; if (!c || c.args.length < 2 || !c.args.slice(0, 2).every((a, i) => a.k === 'local' && a.name === paramNames[i])) return true;
+      if (c.kind === 'super') return c.args.length > 2; c.args = c.args.slice(2); return true;
+    });
     if (unreachable && env.opts.showDead !== false) stmts.push({ k: 'comment', s: unreachable + ' unreachable block(s) omitted (dead code / junk inserted by an obfuscator?)' });
 
     // ---------------- printing ----------------
-    const P = { simple: env.simple, mapField: env.mapField, mapMethod: env.mapMethod, thisName: env.thisName, lambdaBody: env.lambdaBody };
+    const P = { simple: env.simple, mapField: env.mapField, mapMethod: env.mapMethod, thisName: env.thisName, lambdaBody: env.lambdaBody, anonBody: env.anonBody, subst: env.subst, up: env.up, outerOf: env.outerOf, outer: { names: usedNames, base: (env.slotBase || 0) + code.maxLocals } };
     const outLines = [];
     const labelUsed = new Set();
     (function collect(list) { for (const s of list) { if (s.k === 'goto') labelUsed.add(s.pc); for (const key of ['then', 'els', 'body']) if (s[key]) collect(s[key]); if (s.cases) s.cases.forEach(c => collect(c.body)); if (s.catches) s.catches.forEach(c => collect(c.body)); } })(stmts);
+    tidyStructure(); labelUsed.clear(); eachStmt(stmts, s => { if (s.k === 'goto') labelUsed.add(s.pc); });
+    placeDecls(stmts, new Set(declared));
+    const inits = m.name === '<clinit>' && env.hoist ? env.hoist(stmts, e => printExpr(e, P, 1), noteOf, P) : null;
     printList(stmts, 0);
-    function declPrefix(target, v) {
-      if (target.k !== 'local' && target.k !== 'stk') return '';
-      const n = target.k === 'stk' ? target.name : target.name;
-      if (declared.has(n)) return '';
-      declared.add(n);
-      let t = target.gdesc ? sigTypeSafe(target.gdesc) : null;
+    function declType(target, v) {
+      let t = target.gdesc ? sigTypeSafe(target.gdesc) : target.ldesc ? typeName(target.ldesc, env.simple) : target.web ? typeName(webType(target.web), env.simple) : null;
       if (!t) t = target.jt && target.jt !== OBJ && target.jt !== 'null' ? env.simple && typeName(target.jt, env.simple) : null;
       if (!t && v && v.jt && v.jt !== 'null' && v.jt !== 'V') t = typeName(v.jt, env.simple);
-      return (t || 'Object') + ' ';
+      return t || 'Object';
     }
+    function assignText(s) {
+      const aop = assignOp(s), rhs = assignRhs(s);
+      if (s.v && s.v.k === 'compound') return printExpr(s.v, P);
+      if (!s.dcl && (aop === '+=' || aop === '-=') && rhs.k === 'lit' && rhs.v === 1 && /^[IJSB]$/.test(s.target.jt || '')) return lhs(s) + (aop === '+=' ? '++' : '--');
+      return lhs(s) + ' ' + aop + ' ' + printExpr(rhs, P, 1);
+    }
+    /** Final static fields may only be assigned by their simple name. */
+    function lhs(s) { const t = s.target; return m.name === '<clinit>' && t.k === 'field' && !t.obj && t.owner === env.thisName ? P.mapField(t.owner, t.name, t.desc) : printExpr(t, P); }
     function sigTypeSafe(s) { try { return sigParser(s, env.simple).field(); } catch (e) { return null; } }
     function emitText(pad, text) { const parts = text.split('\n'); outLines.push(pad + parts[0]); for (let k = 1; k < parts.length; k++) outLines.push(pad + parts[k]); }
     function printList(list, d) {
@@ -1203,17 +1387,17 @@
           case 'label': if (labelUsed.has(s.pc)) outLines.push(pad.slice(4) + 'L' + s.pc + ':'); break;
           case 'comment': outLines.push(pad + '// ' + s.s); break;
           case 'expr': {
+            while (s.e.k === 'cast') s.e = s.e.a; // a value nobody uses: Java only allows calls and the like as statements
+            if (/^(bin|cond|and|or|not|neg|tern|inst|field|aget|alen|lambda|concat|newarr|cls|lit|cmp)$/.test(s.e.k)) { let n = 'unused'; for (let q = 2; usedNames.has(n); q++) n = 'unused' + q; usedNames.add(n); emitText(pad, (s.e.k === 'lambda' ? typeName(s.e.jt, env.simple) : 'var') + ' ' + n + ' = ' + printExpr(s.e, P, 1) + ';'); break; }
             if (s.e.k === 'raw' && s.e.mon === 'enter') { outLines.push(pad + '// monitorenter(' + printExpr(s.e.a, P) + ')  -- synchronized block'); break; }
             if (s.e.k === 'raw' && s.e.mon === 'exit') { outLines.push(pad + '// monitorexit(' + printExpr(s.e.a, P) + ')'); break; }
             emitText(pad, printExpr(s.e, P, 0, true) + ';' + noteOf(s.e)); break;
           }
           case 'assign': {
-            if (s.v && s.v.k === 'compound') { outLines.push(pad + printExpr(s.v, P) + ';'); break; }
-            const dp = declPrefix(s.target, s.v);
-            const aop = assignOp(s), rhs = assignRhs(s);
-            if (!dp && (aop === '+=' || aop === '-=') && rhs.k === 'lit' && rhs.v === 1 && (s.target.jt === 'I' || s.target.jt === 'J' || s.target.jt === 'S' || s.target.jt === 'B')) { outLines.push(pad + printExpr(s.target, P) + (aop === '+=' ? '++' : '--') + ';'); break; }
-            emitText(pad, dp + printExpr(s.target, P) + ' ' + aop + ' ' + printExpr(rhs, P, 1) + ';' + noteOf(s.v)); break;
+            emitText(pad, (s.dcl ? declType(s.target, s.v) + ' ' : '') + assignText(s) + ';' + noteOf(s.v)); break;
           }
+          case 'sync': emitText(pad, 'synchronized (' + printExpr(s.e, P) + ') {'); printList(s.body, d + 1); outLines.push(pad + '}'); break;
+          case 'decl': outLines.push(pad + declType(s.target, s.v) + ' ' + s.target.name + ';'); break;
           case 'ret': emitText(pad, 'return' + (s.e ? ' ' + printExpr(s.e, P) : '') + ';' + noteOf(s.e)); break;
           case 'throw': outLines.push(pad + 'throw ' + printExpr(s.e, P) + ';'); break;
           case 'break': outLines.push(pad + 'break' + (s.label ? ' ' + s.label : '') + ';'); break;
@@ -1233,8 +1417,9 @@
           }
           case 'loop': {
             const lab = s.labelObj && s.labelObj.labelUsed ? s.labelObj.label + ': ' : '';
+            if (s.each) { const en = s.each.target.name, alt = s.each.dcl ? en : en + '_each'; emitText(pad, lab + 'for (' + declType(s.each.target, s.each.v) + ' ' + alt + ' : ' + printExpr(s.src, P) + ') {'); if (!s.each.dcl) outLines.push(pad + '    ' + en + ' = ' + alt + ';'); printList(s.body, d + 1); outLines.push(pad + '}'); break; }
             if (s.forInit !== undefined) {
-              outLines.push(pad + lab + 'for (' + s.forInit + '; ' + (s.c ? printExpr(s.c, P) : '') + '; ' + s.forUpd + ') {');
+              outLines.push(pad + lab + 'for (' + (s.forInit.dcl ? declType(s.forInit.target, s.forInit.v) + ' ' : '') + assignText(s.forInit) + '; ' + (s.c ? printExpr(s.c, P) : '') + '; ' + (s.forUpd.k === 'expr' ? printExpr(s.forUpd.e, P, 0, true) : assignText(s.forUpd)) + ') {');
               printList(s.body, d + 1); outLines.push(pad + '}'); break;
             }
             if (s.dowhile) { outLines.push(pad + lab + 'do {'); printList(s.body, d + 1); outLines.push(pad + '} while (' + printExpr(s.c, P) + ');'); break; }
@@ -1246,23 +1431,24 @@
             const se = s.e;
             outLines.push(pad + lab + 'switch (' + printExpr(se, P) + ') {');
             for (const c of s.cases) {
-              for (const k of c.keys) outLines.push(pad + '    case ' + (se.jt === 'C' ? printExpr(lit(k, 'C'), P) : k) + ':');
+              for (const k of c.keys) outLines.push(pad + '    case ' + (typeof k === 'string' ? strLit(k) : se.jt === 'C' ? printExpr(lit(k, 'C'), P) : k) + ':');
               if (c.def) outLines.push(pad + '    default:');
               printList(c.body, d + 2);
             }
             outLines.push(pad + '}'); break;
           }
           case 'try': {
-            outLines.push(pad + 'try {'); printList(s.body, d + 1);
+            outLines.push(pad + 'try ' + (s.res ? '(' + declType(s.res.target, s.res.v) + ' ' + assignText(s.res) + ') ' : '') + '{'); printList(s.body, d + 1);
             for (const c of s.catches) {
               const isFinally = c.types.every(t => t === null);
               const types = c.types.map(t => t ? env.simple(t) : 'Throwable').join(' | ');
               outLines.push(pad + '} catch (' + types + ' ' + c.v + ') {' + (isFinally ? '  // finally / cleanup handler' : ''));
               printList(c.body, d + 1);
             }
+            if (s.fin) { outLines.push(pad + '} finally {'); printList(s.fin, d + 1); }
             outLines.push(pad + '}'); break;
           }
-          case 'block': printList(s.body, d); break;
+          case 'block': if (s.name) { outLines.push(pad + s.name + ': {'); printList(s.body, d + 1); outLines.push(pad + '}'); } else printList(s.body, d); break;
           default: outLines.push(pad + '/* ? ' + s.k + ' */');
         }
       }
@@ -1274,7 +1460,314 @@
       return '=';
     }
     function assignRhs(s) { const v = s.v; if (assignOp(s) !== '=') return v.b; return v; }
-    return { lines: outLines, gotos: labelUsed.size, linear };
+    return { lines: outLines, gotos: labelUsed.size, linear, inits };
+
+    /* ---- recover source-level statements ---- */
+    function eachStmt(l, fn) { for (const s of l) { fn(s); if (s.res) fn(s.res); for (const q of listsOf(s)) eachStmt(q, fn); if (s.fin) eachStmt(s.fin, fn); } }
+    function mapStmts(l, fn) { eachStmt(l, s => { const f = e => e && mapExpr(e, fn); if (s.k === 'assign') { if (!(s.target.k === 'local' || s.target.k === 'stk')) s.target = f(s.target); s.v = f(s.v); } else if (s.e) s.e = f(s.e); if (s.c && s.c.k) s.c = f(s.c); if (s.forInit) { s.forInit.v = f(s.forInit.v); if (s.forUpd.k === 'expr') s.forUpd.e = f(s.forUpd.e); else s.forUpd.v = f(s.forUpd.v); } }); }
+    function webCounts(l) { const n = new Map(), add = e => walkExpr(e, x => { if (x.web) n.set(x.web, (n.get(x.web) || 0) + 1); }); eachStmt(l, s => { exprsOf(s).forEach(add); if (s.k === 'assign' && s.target.web) add(s.target); if (s.forInit) { add(s.forInit.target); if (s.forUpd.k !== 'expr' && s.forUpd.target.web && exprsOf(s).indexOf(s.forUpd.target) < 0) add(s.forUpd.target); } }); return n; }
+    function leaves(l, label, own) { return l.some(s => (s.k === 'break' && (s.label ? s.label === label : own)) || listsOf(s).concat(s.fin ? [s.fin] : []).some(q => leaves(q, label, own && s.k !== 'loop' && s.k !== 'switch'))); }
+    function ending(l) { const x = l[l.length - 1]; return !!x && (/^(ret|throw|break|continue|goto)$/.test(x.k) || (x.k === 'if' && x.els && ending(x.then) && ending(x.els)) || (x.k === 'block' && !x.name && ending(x.body)) || (x.k === 'sync' && ending(x.body)) || (x.k === 'loop' && !x.c && !x.each && !x.forInit && !x.dowhile && !leaves(x.body, x.labelObj && x.labelObj.label, true)) || (x.k === 'try' && ending(x.body) && x.catches.every(c => ending(c.body)))); }
+    /** if (c) break; rest; break;  ->  if (!c) { rest } break; - and nothing after a statement that never completes. */
+    function norm(l, used) {
+      for (const s of l) { for (const k of ['then', 'els', 'body', 'fin']) if (s[k]) s[k] = norm(s[k], used); if (s.cases) s.cases.forEach(c => c.body = norm(c.body, used)); if (s.catches) s.catches.forEach(c => c.body = norm(c.body, used)); }
+      const o = []; let dead = false; for (const s of l) { if (s.k === 'label' && used.has(s.pc)) dead = false; if (dead && /^(break|continue|goto)$/.test(s.k)) continue; /* only jumps: code that was placed wrongly must stay visible */ o.push(s); if (ending([s])) dead = true; }
+      const out = q => q && /^(break|continue|goto)$/.test(q.k) ? q.k + (q.label || '') + (q.pc || '') : null, end = out(o[o.length - 1]);
+      if (end) for (let i = o.length - 2; i >= 0 && o[i].k !== 'label'; i--) { const s = o[i]; if (s.k !== 'if' || s.els || s.then.length !== 1 || out(s.then[0]) !== end) continue; const rest = o.splice(i + 1, o.length - i - 2); if (!rest.length) o.splice(i, 1, ...(isPure(s.c) ? [] : [{ k: 'expr', e: s.c }])); else { s.c = neg(s.c); s.then = rest; } }
+      return o;
+    }
+    function unlabel(l, to) {
+      const kept = []; let gone = false; // what follows a removed label can only be reached from above
+      for (const s of l) { if (s.k === 'label') { if (to.has(s.pc)) gone = false; else { if (kept.length && kept[kept.length - 1].k !== 'label' && ending(kept)) gone = true; continue; } } if (!gone) kept.push(s); }
+      l = kept;
+      for (const s of l) { for (const k of ['then', 'els', 'body', 'fin']) if (s[k]) s[k] = unlabel(s[k], to); if (s.cases) s.cases.forEach(c => c.body = unlabel(c.body, to)); if (s.catches) s.catches.forEach(c => c.body = unlabel(c.body, to)); }
+      return l;
+    }
+    function tidyStructure() {
+      const used = () => { const t = new Set(); eachStmt(stmts, s => { if (s.k === 'goto') t.add(s.pc); }); return t; };
+      typeInts(); stmts = tailGotos(stmts, new Set(), null); stmts = norm(stmts, used()); stmts = catches(stmts); stmts = tailGotos(stmts, new Set(), null);
+      stmts = unlabel(stmts, used()); // labels nothing jumps to any more
+      if (used().size) { jumps(); stmts = unlabel(stmts, used()); stmts = catches(stmts); }
+      stmts = norm(stmts, used());
+      const n = webCounts(stmts); stmts = sugar(stmts, n);
+      // a catch inside another catch needs a name of its own
+      (function own(l, held) { for (const s of l) {
+        for (const k of ['then', 'els', 'body', 'fin']) if (s[k]) own(s[k], held); if (s.cases) s.cases.forEach(c => own(c.body, held));
+        if (s.catches) for (const c of s.catches) {
+          if (held.has(c.v)) { const was = c.v; let k = 2, now; do now = was.replace(/_\d+$/, '') + '_' + k++; while (held.has(now) || usedNames.has(now)); usedNames.add(now); c.v = now;
+            const at = e => walkExpr(e, x => { if (x.k === 'local' && x.name === was) Object.defineProperty(x, 'name', { value: now, writable: true, enumerable: true, configurable: true }); });
+            eachStmt(c.body, q => { exprsOf(q).forEach(at); if (q.target) at(q.target); }); }
+          own(c.body, new Set(held).add(c.v));
+        } } })(stmts, new Set());
+    }
+    /** Express the jumps that are left as Java: nested ifs, continue, a copy of a short ending, or a labelled block. */
+    function jumps() {
+      const gone = () => { const t = new Set(); eachStmt(stmts, s => { if (s.k === 'goto') t.add(s.pc); }); return t; };
+      const hop = new Map(), has = (l, pc) => { let f = false; eachStmt(l, q => { if (q.k === 'goto' && q.pc === pc) f = true; }); return f; };
+      (function scan(l) { l.forEach((s, i) => { if (s.k === 'label') { let j = i + 1; while (j < l.length && l[j].k === 'label') j++; if (l[j] && l[j].k === 'goto' && l[j].pc !== s.pc) hop.set(s.pc, l[j].pc); } for (const q of listsOf(s)) scan(q); }); })(stmts); // label in front of a goto
+      eachStmt(stmts, s => { if (s.k === 'goto') for (let n = 0; n < 20 && hop.has(s.pc); n++) s.pc = hop.get(s.pc); });
+      // the code after a try that ended up inside its last handler
+      const pull = l => {
+        for (const s of l) for (const k of ['then', 'els', 'body', 'fin']) if (s[k]) s[k] = pull(s[k]);
+        for (const s of l) { if (s.cases) s.cases.forEach(c => c.body = pull(c.body)); if (s.catches) s.catches.forEach(c => c.body = pull(c.body)); }
+        for (let i = 0; i < l.length; i++) {
+          const t = l[i]; if (t.k !== 'try' || t.fin || t.res || !t.catches.length) continue;
+          for (const c of t.catches) {
+            const at = c.body.findIndex(q => q.k === 'label' && (has(t.body, q.pc) || t.catches.some(o => o !== c && has(o.body, q.pc)))); if (at < 0 || mentions(c.body.slice(at), c.v)) continue;
+            const falls = [t.body, ...t.catches.filter(o => o !== c).map(o => o.body)].filter(b => !ending(b)), pc = c.body[at].pc, tail = c.body.slice(at); if (!ending(tail) && falls.length) continue;
+            c.body.splice(at);
+            if (falls.length) { for (const b of falls) b.push({ k: 'break', label: 'after' + pc }); l.splice(i, 1, { k: 'block', name: 'after' + pc, body: [t, ...tail] }); } else l.splice(i + 1, 0, ...tail);
+            break;
+          }
+        }
+        return l;
+      };
+      stmts = tailGotos(pull(stmts), new Set(), null); stmts = tailGotos(catches(norm(stmts, gone())), new Set(), null);
+      // if (c) goto end; rest  ->  if (!c) { rest }
+      const nest = (l, next) => {
+        for (let i = l.length - 1; i >= 0; i--) {
+          const s = l[i], fol = new Set(); let j = i + 1; while (j < l.length && (l[j].k === 'label' || l[j].k === 'comment')) { if (l[j].k === 'label') fol.add(l[j].pc); j++; } if (j >= l.length) next.forEach(q => fol.add(q));
+          if (s.k === 'if' && !s.els && i + 1 < l.length) { const g = s.then[s.then.length - 1], end = l.findIndex((q, k) => k > i && q.k === 'label'), upto = end < 0 ? l.length : end, hit = new Set(); if (end < 0) next.forEach(q => hit.add(q)); else for (let k = end; k < l.length && l[k].k === 'label'; k++) hit.add(l[k].pc); if (g && g.k === 'goto' && hit.has(g.pc) && upto > i + 1) { const rest = l.splice(i + 1, upto - i - 1); s.then.pop(); if (s.then.length) s.els = rest; else { s.c = neg(s.c); s.then = rest; } fol.clear(); hit.forEach(q => fol.add(q)); } }
+          if (s.k === 'if') { nest(s.then, fol); if (s.els) nest(s.els, fol); } else if (s.k === 'try') { nest(s.body, fol); s.catches.forEach(c => nest(c.body, fol)); } else if (s.k === 'block' || s.k === 'sync') nest(s.body, fol); else if (s.k === 'loop') nest(s.body, new Set()); else if (s.k === 'switch') s.cases.forEach((c, k) => nest(c.body, into(s.cases, k, fol)));
+        }
+      };
+      nest(stmts, new Set()); stmts = tailGotos(stmts, new Set(), null);
+      // continue and break of an outer loop
+      const loops = (l, up, next) => l.forEach((s, i) => {
+        const fol = new Set(); let j = i + 1; while (j < l.length && l[j].k === 'label') fol.add(l[j++].pc); if (j >= l.length) next.forEach(q => fol.add(q));
+        if (s.k === 'goto') { for (let k = up.length - 1; k >= 0; k--) { const u = up[k], kind = u.tail.has(s.pc) ? 'continue' : u.after.has(s.pc) ? 'break' : null; if (!kind) continue; const inner = kind === 'break' ? k === up.length - 1 : !up.slice(k + 1).some(q => q.loop); if (!inner) { if (!u.s.labelObj) u.s.labelObj = { label: 'label' + s.pc }; u.s.labelObj.labelUsed = true; } delete s.pc; s.k = kind; s.label = inner ? null : u.s.labelObj.label; return; } return; }
+        if (s.k === 'loop') { const tail = new Set(); for (let k = s.body.length - 1; k >= 0 && s.body[k].k === 'label'; k--) tail.add(s.body[k].pc); loops(s.body, up.concat({ s, tail, after: fol, loop: true }), tail); }
+        else if (s.k === 'switch') s.cases.forEach((c, k) => loops(c.body, up.concat({ s, tail: new Set(), after: fol }), k === s.cases.length - 1 ? fol : new Set()));
+        else for (const q of listsOf(s)) loops(q, up, s.k === 'try' && s.fin ? new Set() : fol);
+      });
+      loops(stmts, [], new Set());
+      // a short ending that several places jump to: write it out at each of them
+      // an ending may only be copied to a place with the same handlers around it, unless it cannot throw
+      const guards = new Map(), guardOf = (s, g) => { if (s.k !== 'try') return g; if (!guards.has(s)) guards.set(s, guards.size + 1); return g + '/' + guards.get(s); };
+      const calm = t => t.every(q => { let ok = q.k !== 'throw'; for (const e of exprsOf(q)) walkExpr(e, x => { if (!/^(lit|this|local|stk|bin|cond|and|or|not|neg|inst|tern)$/.test(x.k) || (x.k === 'bin' && /[/%]/.test(x.op))) ok = false; }); return ok; });
+      const tailAt = new Map(); const tails = new Map(); (function scan(l, g, shut) { l.forEach((s, i) => { if (s.k === 'label' && !shut) { const t = []; for (let j = i + 1; j < l.length && t.length < 3; j++) { if (l[j].k === 'label') continue; t.push(l[j]); if (/^(ret|throw)$/.test(l[j].k)) { tails.set(s.pc, t); tailAt.set(s.pc, calm(t) ? null : g); break; } if (!/^(expr|assign)$/.test(l[j].k)) break; } } for (const q of listsOf(s)) scan(q, q === s.body ? guardOf(s, g) : g, shut || !!s.fin || !!s.res || s.k === 'sync'); }); })(stmts, '', false);
+      const copyE = e => { if (!e || typeof e !== 'object' || !e.k) return e; const o = Object.create(Object.prototype, Object.getOwnPropertyDescriptors(e)); for (const k of ['a', 'b', 'c', 'obj', 'v', 'target', 'i2', 'size', 'e']) if (o[k] && typeof o[k] === 'object' && o[k].k) o[k] = copyE(o[k]); for (const k of ['args', 'init', 'dims', 'parts']) if (Array.isArray(o[k])) o[k] = o[k].map(copyE); return o; };
+      const copyS = s => { const o = Object.assign({}, s); for (const k of ['e', 'v', 'target']) if (o[k]) o[k] = copyE(o[k]); return o; };
+      const fill = (l, shut, g) => { const o = []; for (const s of l) { if (!shut && s.k === 'goto' && tails.has(s.pc) && (tailAt.get(s.pc) == null || tailAt.get(s.pc) === g)) { o.push(...tails.get(s.pc).map(copyS)); continue; } const sh = shut || !!s.fin || !!s.res || s.k === 'sync'; /* closing code runs before the jump arrives */ for (const k of ['then', 'els', 'body', 'fin']) if (s[k]) s[k] = fill(s[k], sh, k === 'body' ? guardOf(s, g) : g); if (s.cases) s.cases.forEach(c => c.body = fill(c.body, sh, g)); if (s.catches) s.catches.forEach(c => c.body = fill(c.body, sh, g)); o.push(s); } return o; };
+      stmts = fill(stmts, false, '');
+      // any other jump forward and out: label: { ... break label; ... }
+      const wrap = l => {
+        for (let j = 0; j < l.length; j++) {
+          if (l[j].k !== 'label') continue; const pc = l[j].pc, i = l.findIndex((q, k) => k < j && has([q], pc)); if (i < 0) continue;
+          const inside = new Set(l.slice(i, j).filter(q => q.k === 'label').map(q => q.pc)); let clash = false; if (inside.size) l.forEach((q, k) => { if (k < i || k > j) inside.forEach(n => { if (has([q], n)) clash = true; }); }); if (clash) continue;
+          const body = l.slice(i, j); eachStmt(body, q => { if (q.k === 'goto' && q.pc === pc) { delete q.pc; q.k = 'break'; q.label = 'block' + pc; } }); l.splice(i, j - i, { k: 'block', body, name: 'block' + pc }); j = i + 1;
+        }
+        for (const s of l) for (const q of listsOf(s)) wrap(q);
+      };
+      wrap(stmts);
+    }
+    /** Decide which int variables are really boolean or char. */
+    function typeInts() {
+      const got = new Map(), put = a => { if (a && a.k === 'assign' && a.target.web && !a.caught) { if (!got.has(a.target.web)) got.set(a.target.web, []); got.get(a.target.web).push(a.v); } }; eachStmt(stmts, s => { put(s); put(s.forInit); });
+      for (const [w, v] of got) { if (w.int) w.vals = v; else if (!w.name && v.every(x => x.jt)) { const t = new Set(v.map(x => x.jt).filter(x => x !== 'null')); if (t.size) w.types = t; } }
+      const ints = new Set(), bad = new Set(), see = new Set(); const ok01 = v => v.k === 'lit' && (v.v === 0 || v.v === 1 || typeof v.v === 'boolean');
+      const zish = (v, d) => v.jt === 'Z' || isBoolish(v) || ok01(v) || (v.k === 'tern' && zish(v.a, d) && zish(v.b, d)) || (v.web && v.web.int && d < 6 && !v.web.arith && v.web.vals.length > 0 && v.web.vals.every(q => zish(q, d + 1)) && v.web.vals.some(q => !ok01(q)));
+      const touch = e => { if (e && e.web && e.web.int) { ints.add(e.web); return e.web; } return null; };
+      const use = (e, ctx) => { // ctx: the type the surrounding code expects
+        if (!e || typeof e !== 'object' || !e.k) return; const w = touch(e); if (w) { if (ctx !== 'Z') bad.add(w); else see.add(w); return; }
+        if (e.k === 'cond' && (e.op === '==' || e.op === '!=') && (ok01(e.b) || ok01(e.a) || (e.a.web && e.b.web))) { use(e.a, 'Z'); use(e.b, 'Z'); return; }
+        if (e.k === 'and' || e.k === 'or') { use(e.a, 'Z'); use(e.b, 'Z'); return; } if (e.k === 'not') { use(e.a, 'Z'); return; } if (e.k === 'tern') { use(e.c, 'Z'); use(e.a, ctx); use(e.b, ctx); return; }
+        if (e.k === 'bin' && /^[&|^]$/.test(e.op) && e.jt === 'Z') { use(e.a, 'Z'); use(e.b, 'Z'); return; }
+        const pd2 = (e.k === 'call' || e.k === 'new' || e.k === 'ctorcall') && e.desc ? parseMethodDesc(e.desc).args : null;
+        for (const key of ['a', 'b', 'c', 'obj', 'v', 'target', 'i2', 'size', 'e']) if (e[key] && typeof e[key] === 'object' && e[key].k) use(e[key], null);
+        for (const key of ['args', 'init', 'dims', 'parts']) if (Array.isArray(e[key])) e[key].forEach((q, i) => use(q, key === 'args' && pd2 && pd2.length === e.args.length ? pd2[i] : key === 'init' && e.et ? e.et : null));
+      };
+      const assignTo = (t, v) => { if (t.web && t.web.int) { touch(t); use(v, 'Z'); } else { if (t.k !== 'local' && t.k !== 'stk') use(t, null); use(v, t.jt); } };
+      eachStmt(stmts, s => { if (s.k === 'assign') assignTo(s.target, s.v); else if (s.k === 'ret') use(s.e, pd.ret); else if (s.k === 'switch') use(s.e, 'I'); else { if (s.e) use(s.e, null); if (s.c && s.c.k) use(s.c, 'Z'); } if (s.forInit) { assignTo(s.forInit.target, s.forInit.v); if (s.forUpd.k === 'expr') use(s.forUpd.e, null); else assignTo(s.forUpd.target, s.forUpd.v); } });
+      let any = false;
+      for (const w of ints) {
+        if (w.arith || !w.vals.length) continue; const all = w.vals;
+        if (all.every(v => v.jt === 'C' || (v.k === 'lit' && v.v >= 32 && v.v < 65536)) && all.some(v => v.jt === 'C')) { w.kind = 'C'; any = true; }
+        else if (all.every(v => v.jt === 'B')) w.kind = 'B'; else if (all.every(v => v.jt === 'S')) w.kind = 'S';
+        else if (all.every(v => zish(v, 0)) && (all.some(v => !ok01(v)) ? true : see.has(w)) && !bad.has(w)) { w.kind = 'Z'; any = true; }
+      }
+      for (let ch = true; ch;) { ch = false; for (const w of ints) if (w.kind === 'Z' && w.vals.some(v => v.web && v.web.int && v.web.kind !== 'Z')) { w.kind = null; ch = true; } } // a boolean never takes its value from an int
+      const set = x => { if (x.web && x.web.kind) x.jt = x.web.kind; };
+      const fit = x => {
+        set(x); if (x.k !== 'cond' || !x.a || !x.b) return null; let { a, b } = x; if (a.jt === 'C' && b.k === 'lit' && b.jt !== 'C') x.b = coerce(b, 'C'); if (b.jt === 'C' && a.k === 'lit') x.a = coerce(a, 'C');
+        if (a.k === 'lit' && b.jt === 'Z') [a, b] = [b, a]; if (a.jt === 'Z' && b.k === 'lit' && (x.op === '==' || x.op === '!=')) { const t = b.v === 1 || b.v === true; return (x.op === '==') === t ? a : neg(a); } return null;
+      };
+      eachStmt(stmts, s => { if (s.target) set(s.target); if (s.forInit) set(s.forInit.target); if (s.forUpd && s.forUpd.target) set(s.forUpd.target); }); mapStmts(stmts, fit);
+      eachStmt(stmts, s => { for (const q of [s, s.forInit]) if (q && q.k === 'assign' && q.target.web && q.target.web.kind) q.v = coerce(q.v, q.target.web.kind); });
+      // the JVM has no boolean: say so explicitly where one is used as a number, or the other way round
+      const num = e => !e || e.jt !== 'Z' && !isBoolish(e) ? e : e.k === 'lit' ? lit(e.v ? 1 : 0, 'I') : { k: 'tern', c: e, a: lit(1, 'I'), b: lit(0, 'I'), jt: 'I' };
+      const boo = e => !e || e.jt !== 'I' && e.jt !== 'B' ? e : e.k === 'lit' ? (e.v === 0 || e.v === 1 ? lit(!!e.v, 'Z') : e) : e.k === 'tern' ? { k: 'tern', c: e.c, a: boo(e.a), b: boo(e.b), jt: 'Z' } : { k: 'cond', op: '!=', a: e, b: lit(0, 'I'), jt: 'Z' };
+      const as = (e, t) => t === 'Z' ? boo(e) : t && /^[IJBSC]$/.test(t) ? num(e) : e, z = e => e.jt === 'Z' || isBoolish(e), one = e => e.k === 'lit' && (e.v === 0 || e.v === 1);
+      mapStmts(stmts, x => {
+        if (x.k === 'bin') {
+          if (/^[&|^]$/.test(x.op) && (z(x.a) || z(x.b))) { if ((z(x.a) || one(x.a)) && (z(x.b) || one(x.b))) { x.a = boo(x.a); x.b = boo(x.b); x.jt = 'Z'; } else { x.a = num(x.a); x.b = num(x.b); } } else if (!/^[&|^]$/.test(x.op)) { x.a = num(x.a); x.b = num(x.b); }
+        } else if (x.k === 'cond') {
+          if (x.op === '==' || x.op === '!=') { if (z(x.a) !== z(x.b)) { if (z(x.a) && one(x.b)) return (x.op === '!=') === !x.b.v ? x.a : neg(x.a); if (z(x.b) && one(x.a)) return (x.op === '!=') === !x.a.v ? x.b : neg(x.b); if (/^[IJBSC]$/.test((z(x.a) ? x.b : x.a).jt || '')) { x.a = num(x.a); x.b = num(x.b); } } } else { x.a = num(x.a); x.b = num(x.b); }
+        } else if (x.k === 'aget') x.i2 = num(x.i2); else if (x.k === 'neg') x.a = num(x.a); else if (x.k === 'cast' && /^[IJFDBSC]$/.test(x.t)) x.a = num(x.a); else if (x.k === 'newarr') { x.dims = x.dims.map(num); if (x.init) x.init = x.init.map(q => as(q, x.et)); }
+        else if (x.k === 'tern') { x.c = boo(x.c); if (z(x.a) !== z(x.b) && (x.a.jt === 'I' || x.b.jt === 'I' || x.a.jt === 'Z' || x.b.jt === 'Z')) { if ((z(x.a) || one(x.a)) && (z(x.b) || one(x.b))) { const t = makeTern(x.c, x.a, x.b); if (t.k === 'tern') { t.a = boo(t.a); t.b = boo(t.b); t.jt = 'Z'; } return t; } x.a = num(x.a); x.b = num(x.b); x.jt = 'I'; } }
+        else if ((x.k === 'call' || x.k === 'new' || x.k === 'ctorcall') && x.desc) { const ds = parseMethodDesc(x.desc).args, off = ds.length - x.args.length; x.args = x.args.map((q, i) => as(q, ds[i + off])); }
+        return null;
+      });
+      eachStmt(stmts, s => { for (const q of [s, s.forInit, s.forUpd]) if (q && q.k === 'assign') q.v = as(q.v, q.target.jt); if (s.k === 'ret') s.e = as(s.e, pd.ret); if (s.k === 'switch') s.e = num(s.e); if ((s.k === 'if' || s.k === 'loop') && s.c) s.c = boo(s.c); });
+    }
+    /** Labels that the end of case k runs into. */
+    function into(cases, k, fol) { const t = new Set(); for (let i = k + 1; i < cases.length; i++) { for (const q of cases[i].body) { if (q.k !== 'label') return t; t.add(q.pc); } } fol.forEach(q => t.add(q)); return t; }
+    /** Jumps to the place control would reach anyway, and jumps that are really a break. */
+    function tailGotos(l, next, brk) {
+      let out = l;
+      for (let i = l.length - 1; i >= 0; i--) {
+        const s = l[i]; let j = i + 1; const fol = new Set(); while (j < l.length && (l[j].k === 'label' || l[j].k === 'comment')) { if (l[j].k === 'label') fol.add(l[j].pc); j++; } if (j >= l.length) next.forEach(q => fol.add(q));
+        if (s.k === 'goto') { if (fol.has(s.pc)) { out = out.slice(0, i).concat(out.slice(i + 1)); continue; } if (brk && brk.has(s.pc)) l[i] = out[i] = { k: 'break' }; continue; }
+        if (s.k === 'if') { s.then = tailGotos(s.then, fol, brk); if (s.els) { s.els = tailGotos(s.els, fol, brk); if (!s.els.length) s.els = null; } if (!s.then.length && s.els) { s.c = neg(s.c); s.then = s.els; s.els = null; } }
+        else if (s.k === 'try') { s.body = tailGotos(s.body, fol, brk); s.catches.forEach(c => c.body = tailGotos(c.body, fol, brk)); }
+        else if (s.k === 'block' || s.k === 'sync') s.body = tailGotos(s.body, fol, brk);
+        else if (s.k === 'loop') s.body = tailGotos(s.body, new Set(), fol);
+        else if (s.k === 'switch') s.cases.forEach((c, k) => c.body = tailGotos(c.body, into(s.cases, k, fol), fol));
+      }
+      return out;
+    }
+    /** try/finally and try-with-resources, undoing the copies the compiler makes of the closing code. */
+    function catches(l) {
+      for (const s of l) for (const k of ['then', 'els', 'body']) if (s[k]) s[k] = catches(s[k]);
+      for (const s of l) { if (s.cases) s.cases.forEach(c => c.body = catches(c.body)); if (s.catches) s.catches.forEach(c => c.body = catches(c.body)); }
+      for (let i = 0; i < l.length; i++) {
+        const t = l[i]; if (t.k !== 'try' || !t.catches.length) continue;
+        const open = t.catches.filter(c => !ending(c.body)); // code after the try that only this handler can reach
+        if (open.length === 1 && ending(t.body) && i + 1 < l.length && !l.slice(i + 1).some(q => q.k === 'label') && mentions(l.slice(i + 1), open[0].v)) { open[0].body.push(...l.slice(i + 1)); l = l.slice(0, i + 1); }
+        const c = t.catches[t.catches.length - 1], th = c.body[c.body.length - 1]; if (!th || th.k !== 'throw' || !th.e || th.e.name !== c.v) continue; const F = c.body.slice(0, -1);
+        const any = c.types.every(q => q === null), rs = l[i - 1];
+        if (t.catches.length === 1 && rs && rs.k === 'assign' && rs.target.k === 'local' && F.length === 1) { // resource = ...; try { ... } catch (Throwable t) { close, addSuppressed; throw t; }
+          const g = F[0].k === 'if' && !F[0].els && F[0].then.length === 1 ? F[0].then[0] : F[0], nm = rs.target.name; const isClose = q => q && q.k === 'expr' && q.e.k === 'call' && q.e.name === 'close' && q.e.desc === '()V' && q.e.obj && q.e.obj.name === nm;
+          if (g.k === 'try' && g.body.length === 1 && isClose(g.body[0]) && g.catches.length === 1 && g.catches[0].body.length === 1 && g.catches[0].body[0].k === 'expr' && g.catches[0].body[0].e.name === 'addSuppressed') {
+            const shut = q => isClose(q) || (q.k === 'if' && !q.els && q.then.length === 1 && isClose(q.then[0])), b = unfinally(t.body, 1, q => shut(q[0]), true, F);
+            if (b) { t.body = b; t.res = rs; t.catches = []; l = l.slice(0, i - 1).concat(l.slice(i)); i--; continue; }
+          }
+        }
+        if (!any || !F.length || mentions(F, c.v)) continue; const key = text(F), same = q => text(q) === key; let ok = true;
+        const b = unfinally(t.body, F.length, same, true, F); if (!b) continue; const cs = []; for (const q of t.catches.slice(0, -1)) { const d = unfinally(q.body, F.length, same, true, F); if (!d) { ok = false; break; } cs.push(d); } if (!ok) continue;
+        t.body = b; t.catches = t.catches.slice(0, -1); cs.forEach((d, k) => t.catches[k].body = d); t.fin = F;
+        const en = l[i - 1]; // monitorenter; try { ... } finally { monitorexit }
+        if (!t.catches.length && F.length === 1 && F[0].k === 'expr' && F[0].e.mon === 'exit' && en && en.k === 'expr' && en.e.mon === 'enter') {
+          let on = en.e.a, from = i - 1; const pv = l[i - 2]; if (pv && pv.k === 'assign' && pv.target.k === 'local' && on.k === 'local' && pv.target.name === on.name && !mentions(t.body, on.name) && !mentions(l.slice(i + 1), on.name)) { on = pv.v; from--; }
+          l = l.slice(0, from).concat([{ k: 'sync', e: on, body: t.body }], l.slice(i + 1)); i = from; continue;
+        }
+        if (!t.catches.length && t.body.length === 1 && t.body[0].k === 'try' && !t.body[0].fin) { const q = t.body[0]; t.body = q.body; t.catches = q.catches; t.res = q.res; }
+      }
+      for (const t of l) if (t.k === 'try' && !t.res && !t.fin && t.catches.length && t.body.length === 1 && t.body[0].k === 'try' && t.body[0].res && !t.body[0].catches.length) { t.res = t.body[0].res; t.body = t.body[0].body; }
+      return l;
+    }
+    function mentions(l, n) { let hit = false; eachStmt(l, s => { for (const e of exprsOf(s)) walkExpr(e, x => { if (x.name === n && (x.k === 'local' || x.k === 'stk')) hit = true; }); if (s.target && s.target.name === n) hit = true; }); return hit; }
+    function text(l) { return l.map(s => { let t = s.k + (s.label || '') + (s.pc || ''); if (s.target) t += printExpr(s.target, P) + '='; for (const e of exprsOf(s)) if (e) t += '(' + printExpr(e, P) + ')'; if (s.cases) t += JSON.stringify(s.cases.map(c => [c.keys, c.def])); return t + listsOf(s).map(q => '{' + text(q) + '}').join('') + (s.fin ? 'F' + text(s.fin) : ''); }).join(';'); }
+    /** Remove the copy of the closing code in front of every way out. Null when one of them has no copy. */
+    function unfinally(l, n, same, fall, F) {
+      const set = new Set(); eachStmt(F || [], s => { const t = s.target; if (t && t.name) set.add(t.name); for (const e of exprsOf(s)) walkExpr(e, x => { if ((x.k === 'postinc' || x.k === 'compound') && x.target && x.target.name) set.add(x.target.name); }); });
+      const steady = e => { let ok = true; walkExpr(e, x => { if (!/^(lit|this|cls|local|stk|bin|cond|and|or|not|neg|cast|inst|tern)$/.test(x.k) || (x.name && set.has(x.name)) || (x.k === 'bin' && /[/%]/.test(x.op))) ok = false; }); return ok; }; // the value is the same before and after the closing code
+      const within = new Set(); eachStmt(l, s => { if (s.k === 'block' && s.name) within.add(s.name); if (s.labelObj) within.add(s.labelObj.label); }); // labels that do not leave the try
+      const go = (l, fall, inner) => {
+        const out = l.slice(); const cut = i => { if (i >= n && same(out.slice(i - n, i))) { out.splice(i - n, n); return true; } return false; };
+        let k = out.length - 1; if (fall && !ending(out)) { // falls out of the try at the end
+          if (cut(out.length)) k = out.length - 1; else { const s = out[out.length - 1]; if (!s || !(s.k === 'try' || (s.k === 'if' && s.els) || s.k === 'block')) return null; if (s.k === 'if') { const a = go(s.then, true, inner), b = go(s.els, true, inner); if (!a || !b) return null; out[out.length - 1] = Object.assign({}, s, { then: a, els: b.length ? b : null }); } else if (s.k === 'block') { const a = go(s.body, true, inner); if (!a) return null; out[out.length - 1] = Object.assign({}, s, { body: a }); } else { const a = go(s.body, true, inner), cs = s.catches.map(c => go(c.body, true, inner)); if (!a || cs.some(q => !q)) return null; out[out.length - 1] = Object.assign({}, s, { body: a, catches: s.catches.map((c, q) => Object.assign({}, c, { body: cs[q] })) }); } k = out.length - 2; }
+        }
+        for (; k >= 0; k--) {
+          const s = out[k];
+          if (s.k === 'ret' || s.k === 'goto' || ((s.k === 'break' || s.k === 'continue') && (s.label ? !within.has(s.label) : s.k === 'break' ? !inner : inner < 2))) { if (s.k === 'ret' && s.e && !steady(s.e)) return null; if (!cut(k)) return null; k -= n; const a = out[k - 1]; if (s.k === 'ret' && s.e && s.e.web && a && a.k === 'assign' && a.target.web === s.e.web) { out.splice(k - 1, 2, { k: 'ret', e: a.v }); k--; } continue; }
+          const sub = {}; for (const key of ['then', 'els', 'body']) if (s[key]) { sub[key] = go(s[key], false, s.k === 'loop' ? 2 : inner); if (!sub[key]) return null; }
+          if (s.cases) { sub.cases = s.cases.map(c => { const b = go(c.body, false, Math.max(inner, 1)); return b && Object.assign({}, c, { body: b }); }); if (sub.cases.some(c => !c)) return null; } if (s.catches) { sub.catches = s.catches.map(c => { const b = go(c.body, false, inner); return b && Object.assign({}, c, { body: b }); }); if (sub.catches.some(c => !c)) return null; }
+          if (Object.keys(sub).length) out[k] = Object.assign({}, s, sub);
+        }
+        return out;
+      };
+      return go(l, fall, 0);
+    }
+    /** for-each loops and switches on strings. */
+    function sugar(l, n) {
+      for (const s of l) { for (const k of ['then', 'els', 'body', 'fin']) if (s[k]) s[k] = sugar(s[k], n); if (s.cases) s.cases.forEach(c => c.body = sugar(c.body, n)); if (s.catches) s.catches.forEach(c => c.body = sugar(c.body, n)); }
+      const cnt = t => t && t.web ? n.get(t.web) || 0 : -1, is = (e, t) => e && e.k === 'local' && t.web && e.web === t.web;
+      for (let i = 0; i < l.length; i++) {
+        const s = l[i], a = l[i - 1], b = l[i - 2];
+        if (s.k === 'loop' && s.forInit && !s.each && a && b && a.k === 'assign' && b.k === 'assign' && a.v.k === 'alen' && is(a.v.a, b.target) && s.body.length) { // T[] arr = x; int len = arr.length; for (int i = 0; i < len; i++) { T v = arr[i];
+          const iv = s.forInit.target, f = s.body[0];
+          if (s.forInit.v.k === 'lit' && s.forInit.v.v === 0 && s.c.k === 'cond' && s.c.op === '<' && is(s.c.a, iv) && is(s.c.b, a.target) && f.k === 'assign' && f.target.k === 'local' && f.v.k === 'aget' && is(f.v.a, b.target) && is(f.v.i2, iv) && cnt(a.target) === 2 && cnt(b.target) === 3 && cnt(iv) === 4) {
+            l.splice(i - 2, 3, { k: 'loop', body: s.body.slice(1), labelObj: s.labelObj, each: f, c: null, src: b.v }); i -= 2; continue;
+          }
+        }
+        if (s.k === 'loop' && !s.forInit && !s.dowhile && a && a.k === 'assign' && a.v.k === 'call' && a.v.name === 'iterator' && a.v.desc === '()Ljava/util/Iterator;' && a.v.obj && s.c && s.c.k === 'call' && s.c.name === 'hasNext' && is(s.c.obj, a.target) && s.body.length && cnt(a.target) === 3) {
+          const f = s.body[0]; let v = f.k === 'assign' && f.target.k === 'local' ? f.v : null; if (v && v.k === 'call' && /^(int|long|double|float|boolean|byte|char|short)Value$/.test(v.name) && v.obj) v = v.obj; if (v && v.k === 'cast') v = v.a;
+          if (v && v.k === 'call' && v.name === 'next' && is(v.obj, a.target)) { l.splice(i - 1, 2, { k: 'loop', body: s.body.slice(1), labelObj: s.labelObj, each: f, c: null, src: a.v.obj }); i--; continue; }
+        }
+        if (s.k === 'switch' && i >= 3 && l[i - 1].k === 'switch' && a.e.k === 'call' && a.e.name === 'hashCode' && b.k === 'assign' && b.v.k === 'lit' && b.v.v === -1 && is(s.e, b.target)) {
+          const sv = a.e.obj, d = l[i - 3]; if (!sv || d.k !== 'assign' || !is(sv, d.target)) continue; const keys = new Map(); let good = true, eq = 0;
+          const strOf = c => c.k === 'call' && c.name === 'equals' && is(c.obj, d.target) && c.args[0].k === 'lit' ? c.args[0].v : null;
+          const scan = (q, cur) => { for (const x of q) { if (x.k === 'if') { const p0 = strOf(x.c), n0 = x.c.k === 'not' ? strOf(x.c.a) : null; if (p0 !== null) { eq++; scan(x.then, p0); if (x.els) scan(x.els, null); } else if (n0 !== null) { eq++; scan(x.then, null); if (x.els) scan(x.els, n0); else cur = n0; } else good = false; } else if (x.k === 'assign' && is(x.target, b.target) && x.v.k === 'lit' && cur !== null) { keys.set(x.v.v, (keys.get(x.v.v) || []).concat(cur)); } else if (x.k !== 'break') good = false; } };
+          a.cases.forEach(c => scan(c.body, null)); if (!good || cnt(d.target) !== 2 + eq || !s.cases.every(c => c.keys.every(k => keys.has(k)))) continue;
+          s.e = d.v; s.cases.forEach(c => c.keys = [].concat(...c.keys.map(k => keys.get(k)))); l.splice(i - 3, 3); i -= 3;
+        }
+      }
+      return l;
+    }
+
+    /* ---- declarations ---- */
+    function exprsOf(s) { // expressions evaluated by the statement itself, in order; the plain target of an assignment is not a read
+      switch (s.k) {
+        case 'assign': return s.target.k === 'local' || s.target.k === 'stk' ? [s.v] : [s.target, s.v];
+        case 'expr': case 'ret': case 'throw': case 'switch': case 'sync': return [s.e];
+        case 'if': return [s.c];
+        case 'try': return s.res ? [s.res.v] : [];
+        case 'loop': return s.each ? [s.src] : [s.forInit && s.forInit.v, s.c, ...(s.forUpd ? s.forUpd.k === 'expr' ? [s.forUpd.e] : [s.forUpd.v, s.forUpd.target] : [])];
+        default: return [];
+      }
+    }
+    function listsOf(s) {
+      const l = []; for (const k of ['then', 'els', 'body']) if (s[k]) l.push(s[k]); if (s.cases) s.cases.forEach(c => l.push(c.body)); if (s.catches) s.catches.forEach(c => l.push(c.body)); if (s.fin) l.push(s.fin); return l;
+    }
+    /** Put every local variable's declaration in the innermost block that covers all its uses. */
+    function placeDecls(list, known) {
+      const info = new Map(); // statement -> {own: names in its own expressions, all: names anywhere inside}
+      const study = s => {
+        let i = info.get(s); if (i) return i; i = { own: new Set(), all: new Set(), def: null }; info.set(s, i);
+        for (const e of exprsOf(s)) walkExpr(e, x => { if (x.k === 'local' || x.k === 'stk') i.own.add(x.name); });
+        if (s.k === 'assign' && (s.target.k === 'local' || s.target.k === 'stk')) i.def = s.target.name; if (s.forInit) i.def = s.forInit.target.name; if (s.each) i.def = s.each.target.name;
+        i.own.forEach(n => i.all.add(n)); if (i.def) i.all.add(i.def);
+        for (const l of listsOf(s)) for (const q of l) for (const n of study(q).all) i.all.add(n);
+        if (s.res) { s.res.dcl = true; i.all.delete(s.res.target.name); }
+        if (s.catches) for (const c of s.catches) { const inCatch = new Set(); for (const q of c.body) for (const n of study(q).all) inCatch.add(n); if (inCatch.has(c.v)) { let other = false; for (const l of listsOf(s)) if (l !== c.body) for (const q of l) if (study(q).all.has(c.v)) other = true; if (!other) i.all.delete(c.v); } }
+        return i;
+      };
+      const ends = l => { const x = l[l.length - 1]; return !!x && (/^(ret|throw|break|continue|goto)$/.test(x.k) || (x.k === 'if' && x.els && ends(x.then) && ends(x.els)) || (x.k === 'block' && ends(x.body))); };
+      // what a statement does with n first: 'read' (may need an earlier value), 'def' (always assigns), 'maybe', or null
+      const stat = (s, n) => {
+        const i = study(s); if (!i.all.has(n)) return null;
+        if (s.k === 'assign') return i.own.has(n) ? 'read' : 'def';
+        if (s.k === 'loop') { if ((s.forInit || s.each) && i.def === n) return 'def'; if (!s.dowhile && i.own.has(n)) return 'read'; const b = statList(s.body, n); return b === 'read' || (s.dowhile && i.own.has(n) && b !== 'def') ? 'read' : b === 'def' && s.dowhile ? 'def' : 'maybe'; }
+        if (i.own.has(n)) return 'read';
+        if (s.k === 'if') { const a = statList(s.then, n), b = statList(s.els || [], n); if (a === 'read' || b === 'read') return 'read'; return (a === 'def' || ends(s.then)) && (b === 'def' || (s.els && ends(s.els))) ? 'def' : 'maybe'; }
+        if (s.k === 'block') return statList(s.body, n);
+        for (const l of listsOf(s)) if (statList(l, n) === 'read') return 'read'; return 'maybe';
+      };
+      const statList = (l, n) => { let seen = null; for (const s of l) { const t = stat(s, n); if (t === 'read') return 'read'; if (t === 'def') return 'def'; if (t) seen = t; } return seen; };
+      const firstAssign = (l, n) => { for (const s of l) { if (s.k === 'assign' && s.target.name === n && (s.target.k === 'local' || s.target.k === 'stk')) return s; if (s.forInit && s.forInit.target.name === n) return s.forInit; if (s.each && s.each.target.name === n) return s.each; for (const q of listsOf(s)) { const f = firstAssign(q, n); if (f) return f; } } return null; };
+      const place = (l, done) => {
+        const order = [], at = new Map(); l.forEach((s, k) => { for (const n of study(s).all) if (!done.has(n)) { if (!at.has(n)) { at.set(n, []); order.push(n); } at.get(n).push(k); } });
+        const before = new Map(), inner = new Map(), since = new Map();
+        for (const n of order) {
+          const ks = at.get(n); const groups = []; let live = false;
+          for (let q = ks.length - 1; q >= 0; q--) { const st = stat(l[ks[q]], n); if (live) groups[0].unshift(ks[q]); else groups.unshift([ks[q]]); live = st === 'read' || (live && st !== 'def'); }
+          let here = false;
+          for (const g of groups) {
+            if (here !== false) break; const s0 = l[g[0]], i0 = study(s0); // once declared at this level it stays declared
+            if (g.length === 1 && s0.k === 'loop' && (s0.forInit || s0.each) && i0.def === n) { (s0.forInit || s0.each).dcl = true; if (!inner.has(g[0])) inner.set(g[0], new Set()); inner.get(g[0]).add(n); continue; }
+            if (s0.k === 'assign' && i0.def === n && !i0.own.has(n)) { s0.dcl = true; here = g[0]; continue; }
+            const holders = s0.k === 'switch' ? s0.cases.filter(c => c.body.some(q => study(q).all.has(n))).length : 0;
+            if (g.length === 1 && !i0.own.has(n) && listsOf(s0).length && holders < 2 && stat(s0, n) !== 'read') continue; // lives entirely inside
+            const f = firstAssign(g.map(k => l[k]), n); if (f) { if (!before.has(g[0])) before.set(g[0], []); before.get(g[0]).push({ k: 'decl', target: f.target, v: f.v }); } here = g[0];
+          }
+          if (here !== false) since.set(n, here);
+        }
+        l.forEach((s, k) => { const base = new Set(done); for (const [n, at0] of since) if (at0 <= k) base.add(n); if (inner.has(k)) for (const n of inner.get(k)) base.add(n); if (s.catches) { place(s.body, s.res ? new Set([...base, s.res.target.name]) : new Set(base)); if (s.fin) place(s.fin, new Set(base)); for (const c of s.catches) { const d = new Set(base); d.add(c.v); place(c.body, d); } } else for (const q of listsOf(s)) place(q, new Set(base)); });
+        for (const k of [...before.keys()].sort((a, b) => b - a)) l.splice(k, 0, ...before.get(k));
+      };
+      place(list, known);
+    }
 
     /* ---- simplification ---- */
     function simplifyList(list) {
@@ -1319,10 +1812,7 @@
           const prev = r[r.length - 1]; const lastB = s.body[s.body.length - 1];
           if (prev.k === 'assign' && prev.target.k === 'local' && lastB && isIncOf(lastB, prev.target) && refsLocal(s.c, prev.target.i) && countContinues(s.body, 0) === 0) {
             r.pop();
-            const dp = declPrefix(prev.target, prev.v);
-            s.forInit = dp + printExpr(prev.target, { simple: env.simple, mapField: env.mapField, mapMethod: env.mapMethod, thisName: env.thisName }) + ' = ' + printExpr(prev.v, { simple: env.simple, mapField: env.mapField, mapMethod: env.mapMethod, thisName: env.thisName });
-            s.body.pop();
-            s.forUpd = lastB.k === 'expr' ? printExpr(lastB.e, { simple: env.simple, mapField: env.mapField, mapMethod: env.mapMethod, thisName: env.thisName }) : printExpr(lastB.target, { simple: env.simple }) + ' = ' + printExpr(lastB.v, { simple: env.simple, mapField: env.mapField, mapMethod: env.mapMethod, thisName: env.thisName });
+            s.forInit = prev; s.body.pop(); s.forUpd = lastB;
           }
         }
         r.push(s);
@@ -1344,7 +1834,7 @@
       if (av === true && isBoolish(b2)) return { k: 'or', a: c, b: b2, jt: 'Z' };
       if (av === false && isBoolish(b2)) return { k: 'and', a: neg(c), b: b2, jt: 'Z' };
       if (bb === true && isBoolish(a)) return { k: 'or', a: neg(c), b: a, jt: 'Z' };
-      return { k: 'tern', c, a, b: b2, jt: a.jt !== 'null' ? a.jt : b2.jt };
+      return { k: 'tern', c, a, b: b2, jt: a.jt && b2.jt && /^[L[]/.test(a.jt) && /^[L[]/.test(b2.jt) ? commonType(a.jt, b2.jt, env.opts.supersOf) : a.jt !== 'null' ? a.jt : b2.jt };
     }
     function inlineSynthetic(list) {
       // count reads/writes of stk vars over the whole method
@@ -1354,7 +1844,7 @@
           const ex = [];
           if (s.k === 'assign') { if (s.target.k === 'stk' || s.target.synthTmp) { const n = s.target.name; writes.set(n, (writes.get(n) || 0) + 1); } else ex.push(s.target); ex.push(s.v); }
           else if (s.k === 'expr' || s.k === 'ret' || s.k === 'throw') ex.push(s.e);
-          if (s.k === 'if' || s.k === 'loop') ex.push(s.c);
+          if (s.k === 'if' || s.k === 'loop') ex.push(s.c); if (s.forInit) ex.push(s.forInit.v, s.forUpd.k === 'expr' ? s.forUpd.e : s.forUpd.v);
           if (s.k === 'switch') ex.push(s.e);
           for (const e of ex) walkExpr(e, x => { if (x.k === 'stk' || x.synthTmp) reads.set(x.name, (reads.get(x.name) || 0) + 1); });
           for (const key of ['then', 'els', 'body']) if (s[key]) count(s[key]);
@@ -1377,12 +1867,13 @@
             if (s.k !== 'assign' || !(s.target.k === 'stk' || s.target.synthTmp)) continue;
             const n = s.target.name;
             if (writes.get(n) !== 1 || reads.get(n) !== 1) continue;
-            const nx = l[i + 1];
+            let at = i + 1; while (at < l.length - 1 && l[at].k === 'assign' && (l[at].target.k === 'stk' || l[at].target.synthTmp) && !usesName(l[at].v, n) && commute(s.v, l[at].v)) at++;
+            const nx = l[at];
             let done = false;
             const rep = e => mapExpr(e, x => { if (!done && (x.k === 'stk' || x.synthTmp) && x.name === n) { done = true; return s.v; } return null; });
             if (nx.k === 'assign') { if (!(nx.target.k === 'stk' || nx.target.synthTmp)) nx.target = rep(nx.target); nx.v = rep(nx.v); }
             else if (nx.k === 'expr' || nx.k === 'ret' || nx.k === 'throw') nx.e = rep(nx.e);
-            else if (nx.k === 'if' || nx.k === 'loop' && !nx.dowhile) nx.c = rep(nx.c);
+            else if (nx.k === 'loop' && nx.forInit) nx.forInit.v = rep(nx.forInit.v); else if (nx.k === 'if' || nx.k === 'loop' && !nx.dowhile && isPure(s.v)) nx.c = rep(nx.c);
             else if (nx.k === 'switch') nx.e = rep(nx.e);
             if (done) { l.splice(i, 1); changed = true; break; }
           }
@@ -1393,6 +1884,13 @@
     }
   }
 
+  function usesName(e, n) { let f = false; walkExpr(e, x => { if (x.name === n && (x.k === 'stk' || x.synthTmp)) f = true; }); return f; }
+  /** Can the two be evaluated in either order? */
+  function commute(a, b) {
+    const still = e => { let ok = isPure(e) || e.k === 'tern'; walkExpr(e, x => { if (!/^(lit|this|cls|local|stk|caught|bin|cond|and|or|not|neg|cast|inst|tern)$/.test(x.k) || (x.k === 'bin' && /[/%]/.test(x.op))) ok = false; }); return ok; };
+    const moves = e => { let f = false; walkExpr(e, x => { if (x.k === 'postinc' || x.k === 'compound' || x.k === 'assign') f = true; }); return f; };
+    if (moves(a) || moves(b)) return false; return still(a) || still(b) || (isPure(a) && isPure(b));
+  }
   function sameRef(a, b) {
     if (!a || !b || a.k !== b.k) return false;
     if (a.k === 'stk') return a.name === b.name;
@@ -1466,6 +1964,8 @@
       case 'caught': return R('/* caught */ ex', 15);
       case 'raw': return R(e.s, 15);
       case 'field': {
+        if (P.subst && e.obj && e.obj.k === 'this' && e.owner === P.thisName && P.subst.has(e.name)) return R(P.subst.get(e.name), 14);
+        if (P.up && P.subst && e.obj && e.obj.k === 'field' && e.obj.obj && e.obj.obj.k === 'this' && P.subst.get(e.obj.name) === '\u0002' && P.up.has(e.name)) return R(P.up.get(e.name), 14); // captured two levels up
         const n = P.mapField ? P.mapField(e.owner, e.name, e.desc) : e.name;
         if (e.obj) return R(sub(e.obj, 14) + '.' + n, 14);
         return R((e.owner === P.thisName ? P.simple(e.owner) : P.simple(e.owner)) + '.' + n, 14);
@@ -1477,11 +1977,13 @@
         if (e.special === 'super') return R('super.' + n + '(' + args + ')', 14);
         return R(sub(e.obj, 14) + '.' + n + '(' + args + ')', 14);
       }
-      case 'ctorcall': return R(e.kind + '(' + e.args.map(a => pe(a, P).s).join(', ') + ')', 14);
+      case 'ctorcall': if (e.args.length && e.args[0].k === 'local' && P.outerOf && P.outerOf(e.owner) && /\.this$/.test(e.args[0].name)) return R(e.kind + '(' + e.args.slice(1).map(a => pe(a, P).s).join(', ') + ')', 14); return R(e.kind + '(' + e.args.map(a => pe(a, P).s).join(', ') + ')', 14);
       case 'new': {
         const args = e.args.map(a => pe(a, P).s).join(', ');
         const n = P.simple(e.cls);
-        const anon = /\$\d+$/.test(e.cls);
+        const anon = /\$\d+$/.test(e.cls), inl = P.anonBody && !/^java/.test(e.cls) ? P.anonBody(e, P) : null;
+        if (inl) return R('new ' + inl.type + '(' + inl.args.join(', ') + ') {' + (inl.lines.length ? '\n' + inl.lines.join('\n') + '\n' : '') + '}', 14);
+        if (P.outerOf && e.args.length && P.outerOf(e.cls)) { const o = e.args[0], rest = e.args.slice(1).map(a => pe(a, P).s).join(', '), own = P.outerOf(e.cls) === P.thisName && o.k === 'this'; const ot = own ? '' : sub(o, 14); return R(own || ot === P.simple(P.outerOf(e.cls)) + '.this' ? 'new ' + n + '(' + rest + ')' : ot + '.new ' + n.slice(n.lastIndexOf('.') + 1) + '(' + rest + ')', 14); }
         return R('new ' + n + '(' + args + ')' + (anon ? ' /* anonymous class */' : ''), 14);
       }
       case 'uninit': return R('new ' + P.simple(e.cls) + '(/* uninitialized */)', 14);
@@ -1489,7 +1991,7 @@
         if (e.init && e.init.length === e.size && e.dims.length === 1 && e.size > 0) return R('new ' + typeName(e.et, P.simple) + '[]{' + e.init.map(x => pe(x, P).s).join(', ') + '}', 14);
         if (e.init && e.init.length && e.init.length < e.size) return R('new ' + typeName(e.et, P.simple) + '[' + e.size + '] /* partially initialised: {' + e.init.map(x => pe(x, P).s).join(', ') + '} */', 14);
         let base = typeName(e.et, P.simple); let extra = '';
-        if (e.total) { let b = e.jt; for (let k = 0; k < e.total; k++) b = b.slice(1); base = typeName(b, P.simple); extra = '[]'.repeat(e.total - e.dims.length); }
+        if (e.total) { let b = e.jt; for (let k = 0; k < e.total; k++) b = b.slice(1); base = typeName(b, P.simple); extra = '[]'.repeat(e.total - e.dims.length); const q = base.match(/(\[\])+$/); if (q) { extra += q[0]; base = base.slice(0, -q[0].length); } }
         else { const m = base.match(/(\[\])+$/); if (m) { extra = m[0]; base = base.slice(0, -m[0].length); } }
         return R('new ' + base + e.dims.map(d => '[' + pe(d, P).s + ']').join('') + extra, 14);
       }
@@ -1524,7 +2026,11 @@
         return R(t + (e.delta < 0 ? ' -= ' + (-e.delta) : ' += ' + e.delta), 1);
       }
       case 'compound': return R(pe(e.target, P).s + ' ' + e.op + '= ' + pe(e.v, P).s, 1);
-      case 'concat': return R(e.parts.map((x, i) => sub(x, i === 0 ? 11 : 12)).join(' + '), 11);
+      case 'concat': {
+        const str = x => x && (x.jt === STR || x.k === 'concat'), vo = x => x.k === 'call' && x.static && x.owner === 'java/lang/String' && x.name === 'valueOf' && x.desc === '(Ljava/lang/Object;)Ljava/lang/String;'; const ps = e.parts.slice();
+        for (let i = 0; i < ps.length; i++) if (vo(ps[i]) && (i ? true : ps.length > 1 && str(ps[1]) && !vo(ps[1]))) ps[i] = ps[i].args[0]; // one neighbour has to stay a String
+        return R(ps.map((x, i) => sub(x, i === 0 ? 11 : 12)).join(' + '), 11);
+      }
       case 'lambda': {
         const im = e.impl;
         if (!im) return R('/* lambda */', 15);
@@ -1536,9 +2042,9 @@
           return R(P.simple(im.owner) + '::' + iname, 14);
         }
         const ps = sd.args.map((_, i) => 'p' + i);
-        const capturesOnlyThis = e.kind !== 6 ? e.args.length === 1 && e.args[0].k === 'this' : e.args.length === 0;
-        if (capturesOnlyThis && P.lambdaBody && im.owner === P.thisName) {
-          const lb = P.lambdaBody(im.name, im.desc);
+        const recv = e.kind !== 6 ? 1 : 0, caps = e.args.slice(recv);
+        if ((!recv || (e.args[0] && e.args[0].k === 'this')) && caps.every(a => a.k === 'local') && P.lambdaBody && im.owner === P.thisName) {
+          const lb = P.lambdaBody(im.name, im.desc, caps.map(a => a.name), P.outer);
           if (lb) {
             const hd = lb.params.length === 1 ? lb.params[0] : '(' + lb.params.join(', ') + ')';
             const body = lb.lines.filter(l => l.trim() !== '');
@@ -1625,5 +2131,5 @@
     return out.join('\n');
   }
 
-  root.UDecompiler = { decompileClass, bytecodeText, constantPoolText, sigParser };
+  root.UDecompiler = { nestParent, decompileClass, bytecodeText, constantPoolText, sigParser };
 })(typeof self !== 'undefined' ? self : this);

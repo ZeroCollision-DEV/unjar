@@ -1,96 +1,37 @@
-/* Unjar — sandboxed bytecode emulator for string decryption.
+/* Unjar — sandboxed bytecode emulator.
  *
- * Obfuscators (Allatori, ZKM, Stringer-style, Skidfuscator-like XOR, custom
- * "char ^ key" decryptors) hide strings behind static methods or decrypt
- * them all inside <clinit> into a static String[] table. This emulator runs
- * those methods on a whitelist of pure operations (arithmetic, arrays,
- * String/StringBuilder/Base64/charset ops, stack-trace keys). It never touches
- * the network, the filesystem, reflection or threads: anything outside the
- * whitelist aborts the evaluation. The mod's code is never executed for real. */
+ * Obfuscators hide strings, numbers and method calls behind code that runs when the mod loads:
+ * decryptor methods, <clinit> tables, invokedynamic bootstraps. This interpreter runs that code
+ * on modelled values. There is no real file, network, thread or reflection access: library calls
+ * are re-implemented as pure functions (jlib.js) or return an "unknown" marker, and a result that
+ * depends on an unknown is thrown away. The mod itself is never executed. */
 (function (root) {
   'use strict';
   const { disassemble, parseMethodDesc } = root.UClass;
-
-  class Bail extends Error { constructor(m) { super(m); this.bail = true; } }
+  const J = root.UJlib;
+  const { Bail, L, unk, unkObj, isU, NOSUP, b8, arr, jstr, fmtPrim, zero, box, unbox, d2c, c2d, jhash, toInt, SUPER, THROWISH, BOXD } = J;
   const TOP = { top: true };
   const isWideD = d => d === 'J' || d === 'D';
-  const i32 = v => v | 0;
-  const L = v => BigInt.asIntN(64, v);
-  const te = new TextEncoder();
-
-  function enc(str, cs) {
-    cs = (cs || 'UTF-8').toUpperCase().replace('_', '-');
-    if (cs === 'UTF-8' || cs === 'UTF8') return Array.from(te.encode(str), b => (b << 24) >> 24);
-    if (cs === 'UTF-16BE' || cs === 'UTF-16') { const o = cs === 'UTF-16' ? [-2, -1] : []; for (const c of str) { const u = c.charCodeAt(0); o.push(((u >> 8) << 24) >> 24, ((u & 255) << 24) >> 24); } return o; }
-    if (cs === 'UTF-16LE') { const o = []; for (let i = 0; i < str.length; i++) { const u = str.charCodeAt(i); o.push(((u & 255) << 24) >> 24, ((u >> 8) << 24) >> 24); } return o; }
-    // ISO-8859-1 / US-ASCII / default
-    const o = []; for (let i = 0; i < str.length; i++) { const u = str.charCodeAt(i); o.push(u > 255 ? 63 : ((u << 24) >> 24)); } return o;
-  }
-  function dec(bytes, cs, off, len) {
-    off = off || 0; len = len == null ? bytes.length - off : len;
-    const u = new Uint8Array(len); for (let i = 0; i < len; i++) u[i] = bytes[off + i] & 255;
-    cs = (cs || 'UTF-8').toUpperCase().replace('_', '-');
-    try {
-      if (cs === 'ISO-8859-1' || cs === 'US-ASCII' || cs === 'LATIN1') return String.fromCharCode.apply(null, u);
-      return new TextDecoder(cs === 'UTF8' ? 'utf-8' : cs.toLowerCase()).decode(u);
-    } catch (e) { return new TextDecoder().decode(u); }
-  }
-  function jhash(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0; return h; }
-  function b64decode(s) {
-    s = String(s).replace(/[\s]/g, '').replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    let bin; try { bin = atob(s); } catch (e) { throw new Bail('bad base64'); }
-    const o = new Array(bin.length); for (let i = 0; i < bin.length; i++) o[i] = (bin.charCodeAt(i) << 24) >> 24; return o;
-  }
-  function b64encode(arr) { let s = ''; for (const b of arr) s += String.fromCharCode(b & 255); return btoa(s); }
-  function arr(t, d) { return { A: true, t, d }; }
-  function jstr(v) {
-    if (v === null || v === undefined) return 'null';
-    if (typeof v === 'string') return v;
-    if (typeof v === 'bigint') return v.toString();
-    if (typeof v === 'number') return String(v);
-    if (v.SB) return v.s;
-    if (v.CHR) return String.fromCharCode(v.v);
-    if (v.BOX) return v.t === 'C' ? String.fromCharCode(v.v) : v.t === 'Z' ? (v.v ? 'true' : 'false') : String(v.v);
-    throw new Bail('toString of unsupported object');
-  }
+  const NPE = 'java/lang/NullPointerException', AE = 'java/lang/ArithmeticException', AIOOBE = 'java/lang/ArrayIndexOutOfBoundsException';
+  const isRuntimeSlip = e => e instanceof RangeError || e instanceof TypeError || e instanceof SyntaxError; // a modelled call fed something odd
 
   class Emulator {
     constructor(provider, opts) {
       this.provider = provider; // name -> parsed classfile or null
-      this.opts = Object.assign({ stepLimit: 250000, totalBudget: 40000000, maxDepth: 40 }, opts || {});
-      this.statics = new Map(); // cls -> {state, fields}
-      this.cache = new Map();
-      this.code = new Map();
-      this.spent = 0;
-      this.frames = [];
+      this.opts = Object.assign({ stepLimit: 400000, clinitLimit: 5000000, totalBudget: 60000000, maxDepth: 60, resource: null }, opts || {});
+      this.statics = new Map(); // cls -> {state, fields, done}
+      this.cache = new Map(); this.code = new Map(); this.classObjs = new Map(); this.mres = new Map(); this.sites = new Map(); this.condys = new Map();
+      this.spent = 0; this.steps = 0; this.limit = this.opts.stepLimit; this.frames = []; this.capture = false;
       this.stats = { calls: 0, ok: 0, failed: 0, clinits: 0 };
+      this.reasons = new Map();
     }
 
-    methodOf(cls, name, desc) {
-      let c = this.provider(cls); let guard = 0;
-      while (c && guard++ < 20) {
-        const m = c.methods.find(m => m.name === name && m.desc === desc);
-        if (m) return { cf: c, m };
-        c = c.superName ? this.provider(c.superName) : null;
-      }
-      return null;
-    }
-    prepared(cf, m) {
-      const key = cf.name + '.' + m.name + m.desc;
-      let p = this.code.get(key);
-      if (!p) {
-        if (!m.code) throw new Bail('no code');
-        const ins = disassemble(m.code.code); const idx = new Map(); ins.forEach((x, i) => idx.set(x.pc, i));
-        p = { ins, idx, exc: m.code.exc }; this.code.set(key, p);
-      }
-      return p;
-    }
+    /* ---------------- entry points ---------------- */
 
-    /** Public: evaluate a static method with constant args. */
+    /** Evaluate a static method with constant arguments. Result: {ok, value, pure} or {ok:false, reason}. */
     evalStatic(owner, name, desc, args, caller) {
-      const key = owner + '.' + name + desc + '|' + JSON.stringify(args, (k, v) => typeof v === 'bigint' ? v.toString() + 'n' : v) + '|' + (caller ? caller.cls + '.' + caller.method : '');
-      if (this.cache.has(key)) return this.cache.get(key);
+      const k = owner + '.' + name + desc + '|' + JSON.stringify(args, (_, v) => typeof v === 'bigint' ? v + 'n' : Object.is(v, -0) ? '-0' : v) + '|' + (caller ? caller.cls + '.' + caller.method : '');
+      if (this.cache.has(k)) return this.cache.get(k);
       this.stats.calls++;
       let res;
       if (this.spent > this.opts.totalBudget) res = { ok: false, reason: 'emulation budget exhausted' };
@@ -98,92 +39,222 @@
         try {
           const t = this.methodOf(owner, name, desc);
           if (!t) throw new Bail('method not found in archive');
-          this.frames = caller ? [{ cls: caller.cls, m: caller.method }] : [];
-          this.steps = 0;
-          const v = this.invoke(t.cf, t.m, args.map(a => this.fromConst(a)), null);
-          res = { ok: true, value: this.toConst(v) };
+          this.frames = caller ? [{ cls: caller.cls.replace(/\./g, '/'), m: caller.method }] : [];
+          this.initClass(t.cf.name);
+          this.steps = 0; this.limit = this.opts.stepLimit; this.impure = false;
+          res = { ok: true, value: this.toConst(this.invoke(t.cf, t.m, args.map(a => this.fromConst(a)), null)), pure: !this.impure };
           this.stats.ok++;
-        } catch (e) { res = { ok: false, reason: e.bail ? e.message : 'error: ' + e.message }; this.stats.failed++; }
+        } catch (e) {
+          res = { ok: false, reason: this.why(e) }; this.stats.failed++;
+          this.reasons.set(res.reason, (this.reasons.get(res.reason) || 0) + 1);
+        }
       }
-      this.cache.set(key, res);
+      this.cache.set(k, res);
       return res;
     }
-    /** Public: run <clinit> and return the static field values that are constant-like. */
+    why(e) { return e && e.JT ? 'threw ' + (this.typeOf(e.JT) || 'an exception').replace(/\//g, '.') : e && e.bail ? e.message : 'error: ' + (e && e.message); }
+
+    /** Run <clinit> and return its constant statics, keyed "name:desc", and "name" when that is unambiguous. */
     staticsOf(cls) {
-      try { this.steps = 0; this.frames = []; this.initClass(cls); } catch (e) { /* recorded in state */ }
-      const s = this.statics.get(cls);
-      if (!s || s.state !== 'done') return null;
-      const out = {};
-      for (const [k, v] of Object.entries(s.fields)) { const c = this.toConst(v, true); if (c !== undefined) out[k] = c; }
-      return out;
-    }
-
-    fromConst(a) {
-      if (a && typeof a === 'object' && a.arr) return arr(a.t, a.d.slice());
-      return a;
-    }
-    toConst(v, lenient) {
-      if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint' || typeof v === 'boolean') return v;
-      if (v === undefined) return undefined;
-      if (v.A) {
-        if (v.d.length > 100000) return undefined;
-        const d = v.d.map(x => this.toConst(x, true));
-        return { arr: true, t: v.t, d };
+      if (!this.provider(cls)) return null;
+      const s = this.settle(cls);
+      if (s.pub) return s.pub;
+      const cf = this.provider(cls), out = Object.create(null), names = {};
+      const fs = cf.fields.filter(f => f.access & 8); for (const f of fs) names[f.name] = (names[f.name] || 0) + 1;
+      for (const f of fs) {
+        const k = f.name + ':' + f.desc;
+        if (s.state !== 'done' && !this.settled(cf, s, k)) continue;
+        const c = this.toConst(s.fields[k], true); if (c === undefined) continue;
+        out[k] = c; if (names[f.name] === 1) out[f.name] = c;
       }
-      if (v.SB) return v.s;
-      if (lenient) return undefined;
-      throw new Bail('non-constant result');
+      return (s.pub = out);
+    }
+    settle(cls) {
+      if (!this.statics.has(cls)) { this.steps = 0; this.limit = this.opts.clinitLimit; this.frames = []; this.initClass(cls); }
+      return this.statics.get(cls);
+    }
+    // When a <clinit> stopped half way, a field's value counts only if every store to it already ran.
+    settled(cf, s, k) { const need = this.storeCount(cf, s, k); return !need || !!(s.done[k] && s.done[k].size >= need); }
+    storeCount(cf, s, k) {
+      if (!s.total) {
+        s.total = {}; const cl = cf.methods.find(m => m.name === '<clinit>');
+        if (cl && cl.code) for (const x of this.prepared(cl).ins) if (x.op === 179) { const r = cf.cp[x.cpi]; if (r && r.owner === cf.name) { const q = r.name + ':' + r.desc; s.total[q] = (s.total[q] || 0) + 1; } }
+      }
+      return s.total[k] || 0;
     }
 
+    fromConst(a) { return a && typeof a === 'object' && a.arr ? arr(a.t, a.d.map(x => this.fromConst(x))) : a; }
+    toConst(v, lenient) {
+      if (v === null || typeof v !== 'object') return v;
+      if (v.A) {
+        if (v.d.length > 400000 || (v.taint && !lenient)) { if (lenient) return undefined; throw new Bail('array too large or only partly known'); }
+        return { arr: true, t: v.t, d: v.d.map(x => v.taint && x === zero(v.t) ? undefined : this.toConst(x, true)) };
+      }
+      if (lenient) return undefined;
+      if (v.SB && !v.unk) return v.s;
+      throw new Bail(v.U ? 'depends on an unknown value' : 'non-constant result');
+    }
+
+    /* ---------------- classes ---------------- */
+
+    clsObj(n) { let c = this.classObjs.get(n); if (!c) this.classObjs.set(n, c = { CLS: n }); return c; }
+    superOf(n) {
+      const cf = this.provider(n); if (cf) return cf.superName;
+      return SUPER[n] || (n === 'java/lang/Throwable' ? 'java/lang/Object' : n.endsWith('Error') ? 'java/lang/Error' : n.endsWith('Exception') ? 'java/lang/Exception' : null);
+    }
+    isSub(n, t) {
+      if (t === 'java/lang/Object') return true;
+      for (let g = 0; n && g < 40; g++) { if (n === t) return true; const cf = this.provider(n); if (cf && cf.interfaces.some(i => i !== n && this.isSub(i, t))) return true; n = this.superOf(n); }
+      return false;
+    }
+    /** First ancestor that is not in the archive. */
+    libBase(n) { for (let g = 0; n && g < 30; g++) { const c = this.provider(n); if (!c) return n; n = c.superName; } return null; }
+    typeOf(v) {
+      if (typeof v === 'string') return 'java/lang/String'; if (!v || typeof v !== 'object') return null;
+      if (v.OBJ || v.THROW || v.LIB || v.CS) return v.OBJ || v.THROW || v.LIB || v.CS;
+      if (v.BOX) return 'java/lang/' + BOXD[v.t]; if (v.SB) return 'java/lang/StringBuilder'; if (v.CLS) return 'java/lang/Class'; if (v.A) return '[' + v.t; if (v.STE) return 'java/lang/StackTraceElement';
+      if (v.MH) return 'java/lang/invoke/MethodHandle'; if (v.MT) return 'java/lang/invoke/MethodType'; if (v.LOOKUP) return 'java/lang/invoke/MethodHandles$Lookup'; if (v.METH) return 'java/lang/reflect/Method'; if (v.FLD) return 'java/lang/reflect/Field';
+      return null;
+    }
+    instOf(v, n) {
+      if (v === null || v === undefined) return 0; if (isU(v)) return unk('I'); const t = this.typeOf(v); if (!t) return unk('I');
+      if (n === t || n === 'java/lang/Object') return 1; if (v.A) return n[0] === '[' && v.t.length > 1 && n.length > 2 ? unk('I') : 0;
+      if (n === 'java/lang/Number') return v.BOX && !/[CZ]/.test(v.t) ? 1 : 0;
+      if (n === 'java/lang/CharSequence' || n === 'java/lang/Comparable') return typeof v === 'string' || v.SB || v.BOX ? 1 : unk('I');
+      return this.isSub(t, n) ? 1 : v.LIB || v.CS ? unk('I') : 0;
+    }
+    methodOf(cls, name, desc) {
+      const k = cls + '.' + name + desc; if (this.mres.has(k)) return this.mres.get(k);
+      let r = null, c = this.provider(cls), g = 0; const ifs = [];
+      const pick = cf => { const m = cf.methods.find(m => m.name === name && m.desc === desc); return m ? { cf, m } : null; };
+      for (; c && !r && g++ < 30; c = c.superName && this.provider(c.superName)) { r = pick(c); ifs.push(...c.interfaces); }
+      while (!r && ifs.length && g++ < 200) { const ic = this.provider(ifs.shift()); if (!ic) continue; r = pick(ic); if (r && !r.m.code && ifs.length) r = null; ifs.push(...ic.interfaces); }
+      this.mres.set(k, r); return r;
+    }
+    fieldOwner(owner, k, depth) {
+      for (let c = this.provider(owner), g = depth || 0; c && g < 30; g++) {
+        if (c.fields.some(f => (f.access & 8) && f.name + ':' + f.desc === k)) return c.name;
+        for (const i of c.interfaces) { const r = this.fieldOwner(i, k, g + 1); if (r) return r; }
+        c = c.superName && this.provider(c.superName);
+      }
+      return null;
+    }
     initClass(cls) {
       let s = this.statics.get(cls);
       if (s) return s;
       const cf = this.provider(cls);
       if (!cf) throw new Bail('class ' + cls + ' not in archive');
-      s = { state: 'running', fields: {} };
+      s = { state: 'running', fields: Object.create(null), done: Object.create(null) };
       this.statics.set(cls, s);
-      for (const f of cf.fields) if (f.access & 8) {
-        let v = f.desc === 'J' ? 0n : (f.desc.length === 1 ? 0 : null);
-        if (f.attrs.ConstantValue) { const c = cf.cp[f.attrs.ConstantValue]; if (c) v = c.tag === 8 ? c.v : c.v; }
-        s.fields[f.name] = v;
-      }
-      const clinit = cf.methods.find(m => m.name === '<clinit>');
-      if (clinit && clinit.code) {
-        this.stats.clinits++;
-        try { this.invoke(cf, clinit, [], null); s.state = 'done'; }
-        catch (e) { s.state = 'failed'; s.reason = e.message; }
-      } else s.state = 'done';
+      for (const f of cf.fields) if (f.access & 8) { const c = f.attrs.ConstantValue && cf.cp[f.attrs.ConstantValue]; s.fields[f.name + ':' + f.desc] = c ? c.v : zero(f.desc); }
+      if (cf.superName && this.provider(cf.superName)) this.initClass(cf.superName);
+      const cl = cf.methods.find(m => m.name === '<clinit>');
+      if (!cl || !cl.code) { s.state = 'done'; return s; }
+      this.stats.clinits++;
+      const fr = this.frames, lim = this.limit, cap = this.capture; this.limit = Math.max(lim, this.steps + this.opts.clinitLimit); this.capture = false;
+      try { this.invoke(cf, cl, [], null); s.state = 'done'; }
+      catch (e) { if (!e.bail && !e.JT && !isRuntimeSlip(e)) throw e; s.state = 'partial'; s.reason = this.why(e); }
+      this.frames = fr; this.limit = lim; this.capture = cap;
       return s;
     }
-
-    invoke(cf, m, args, self) {
-      if (this.frames.length > this.opts.maxDepth) throw new Bail('recursion too deep');
-      if (m.access & 0x100) throw new Bail('native method');
-      const p = this.prepared(cf, m);
-      const locals = new Array(m.code.maxLocals + 2).fill(undefined);
-      let li = 0;
-      if (!(m.access & 8)) locals[li++] = self;
-      const pd = parseMethodDesc(m.desc);
-      pd.args.forEach((d, i) => { locals[li] = args[i]; li += isWideD(d) ? 2 : 1; });
-      this.frames.unshift({ cls: cf.name, m: m.name });
-      try { return this.run(cf, p, locals); }
-      finally { this.frames.shift(); }
+    getStatic(owner, name, desc) {
+      if (!this.provider(owner)) return desc.length === 1 ? unk(desc) : J.staticField(this, owner, name, desc);
+      const k = name + ':' + desc, o = this.fieldOwner(owner, k); if (!o) return unk(desc);
+      const s = this.initClass(o);
+      if (s.state === 'partial' && !s.done[k] && this.storeCount(this.provider(o), s, k)) return unk(desc);
+      return s.fields[k];
+    }
+    putStatic(owner, name, desc, v, site) {
+      const k = name + ':' + desc, o = this.fieldOwner(owner, k); if (!o) return;
+      const s = this.initClass(o); s.fields[k] = v; (s.done[k] || (s.done[k] = new Set())).add(site);
+      if (s.state !== 'running') { this.impure = true; s.pub = null; }
     }
 
-    run(cf, p, locals) {
-      const { ins, idx } = p; const cp = cf.cp;
-      const st = [];
-      const push = v => st.push(v), pop = () => { if (!st.length) throw new Bail('stack underflow'); return st.pop(); };
-      const pushW = v => { st.push(v); st.push(TOP); }, popW = () => { pop(); return pop(); };
-      const limit = this.opts.stepLimit;
-      let i = 0;
+    /* ---------------- execution ---------------- */
+
+    trace() { return this.frames.map(f => ({ STE: true, c: f.cls.replace(/\//g, '.'), m: f.m })); }
+    jthrow(cls, msg) { return { JT: { THROW: cls, msg: msg || null, trace: this.trace() } }; }
+    prepared(m) {
+      let p = this.code.get(m);
+      if (!p) {
+        if (!m.code) throw new Bail(m.access & 0x100 ? 'native method' : 'abstract method');
+        const ins = disassemble(m.code.code), idx = new Map(); ins.forEach((x, i) => idx.set(x.pc, i));
+        for (const x of ins) if (x.cases) x.map = new Map(x.cases.map(c => [c.key, c.target]));
+        p = { ins, idx, exc: m.code.exc, pd: parseMethodDesc(m.desc) }; this.code.set(m, p);
+      }
+      return p;
+    }
+    invoke(cf, m, args, self) {
+      if (this.frames.length > this.opts.maxDepth) throw new Bail('recursion too deep');
+      const p = this.prepared(m), locals = new Array(m.code.maxLocals + 2).fill(undefined);
+      let li = 0; if (!(m.access & 8)) locals[li++] = self;
+      const da = p.pd.args; for (let i = 0; i < da.length; i++) { locals[li] = args[i]; li += isWideD(da[i]) ? 2 : 1; }
+      const saved = this.frames, mine = [{ cls: cf.name, m: m.name }].concat(saved); this.frames = mine;
+      const fr = { st: [], locals, i: 0, cur: 0 };
+      try {
+        for (;;) {
+          try { return this.run(cf, p, fr); }
+          catch (e) {
+            if (!e || !e.JT) throw e;
+            const pc = p.ins[fr.cur].pc, t = this.typeOf(e.JT) || 'java/lang/Throwable';
+            const h = p.exc.find(x => pc >= x.start && pc < x.end && (!x.type || this.isSub(t, x.type)));
+            if (!h) throw e;
+            this.frames = mine; fr.st = [e.JT]; fr.i = p.idx.get(h.handler); if (fr.i === undefined) throw new Bail('bad handler');
+          }
+        }
+      } finally { this.frames = saved; }
+    }
+
+    run(cf, p, fr) {
+      const { ins, idx } = p, cp = cf.cp, locals = fr.locals, st = fr.st;
+      const push = v => { st.push(v); }, pop = () => { if (!st.length) throw new Bail('stack underflow'); return st.pop(); };
+      const pushW = v => { st.push(v, TOP); }, popW = () => { pop(); return pop(); };
+      const pushD = (v, d) => { if (isWideD(d)) pushW(v); else if (d !== 'V') push(v); }, popD = d => isWideD(d) ? popW() : pop();
+      const popArgs = ds => { const a = new Array(ds.length); for (let k = ds.length - 1; k >= 0; k--) a[k] = popD(ds[k]); return a; };
+      let i = fr.i;
       const jump = t => { const k = idx.get(t); if (k === undefined) throw new Bail('bad jump'); i = k; };
+      const num = v => { if (typeof v !== 'number') throw new Bail('branch on an unknown value'); return v; };
       for (;;) {
-        if (++this.steps > limit) throw new Bail('step limit');
+        if (++this.steps > this.limit) throw new Bail('step limit');
         this.spent++;
-        const x = ins[i]; if (!x) throw new Bail('fell off code');
-        i++;
+        const x = ins[i]; if (!x) throw new Bail('fell off the end of the code');
+        fr.cur = i++;
         const op = x.op;
+
+        if (op >= 96 && op <= 115) { // add sub mul div rem, by type
+          const k = (op - 96) >> 2, ty = op & 3;
+          if (ty & 1) {
+            const b = popW(), a = popW(); if (isU(a) || isU(b)) { pushW(unk(ty === 1 ? 'J' : 'D')); continue; }
+            if (ty === 1) { if (k > 2 && !b) throw this.jthrow(AE); pushW(L(k === 0 ? a + b : k === 1 ? a - b : k === 2 ? a * b : k === 3 ? a / b : a % b)); }
+            else pushW(k === 0 ? a + b : k === 1 ? a - b : k === 2 ? a * b : k === 3 ? a / b : a % b);
+          } else {
+            const b = pop(), a = pop(); if (isU(a) || isU(b)) { push(unk(ty ? 'F' : 'I')); continue; }
+            if (!ty) { if (k > 2 && !b) throw this.jthrow(AE); push(k === 0 ? (a + b) | 0 : k === 1 ? (a - b) | 0 : k === 2 ? Math.imul(a, b) : k === 3 ? (a / b) | 0 : (a % b) | 0); }
+            else push(Math.fround(k === 0 ? a + b : k === 1 ? a - b : k === 2 ? a * b : k === 3 ? a / b : a % b));
+          }
+          continue;
+        }
+        if (op >= 120 && op <= 131) { // shifts and bit logic
+          const wide = op & 1, b = op <= 125 || !wide ? pop() : popW(), a = wide ? popW() : pop();
+          if (isU(a) || isU(b)) { pushD(unk(wide ? 'J' : 'I'), wide ? 'J' : 'I'); continue; }
+          if (wide) { const n = op <= 125 ? BigInt(b & 63) : 0n; pushW(op === 121 ? L(a << n) : op === 123 ? a >> n : op === 125 ? L(BigInt.asUintN(64, a) >> n) : op === 127 ? a & b : op === 129 ? a | b : a ^ b); }
+          else push(op === 120 ? a << b : op === 122 ? a >> b : op === 124 ? (a >>> b) | 0 : op === 126 ? a & b : op === 128 ? a | b : a ^ b);
+          continue;
+        }
+        if (op >= 133 && op <= 147) { // conversions
+          const from = op >= 145 ? 'I' : 'IIIJJJFFFDDD'[op - 133], to = 'JFDIFDIJDIJFBCS'[op - 133]; let v = popD(from);
+          if (isU(v)) v = unk(to);
+          else switch (to) {
+            case 'J': v = from === 'I' ? BigInt(v) : Number.isNaN(v) ? 0n : v >= 9223372036854775807 ? 9223372036854775807n : v <= -9223372036854775808 ? -9223372036854775808n : BigInt(Math.trunc(v)); break;
+            case 'I': v = toInt(v); break; case 'F': v = Math.fround(Number(v)); break; case 'D': v = Number(v); break;
+            case 'B': v = b8(v); break; case 'C': v &= 0xffff; break; case 'S': v = (v << 16) >> 16; break;
+          }
+          pushD(v, to); continue;
+        }
+        if (op >= 148 && op <= 152) { // compares
+          const d = op === 148 ? 'J' : op <= 150 ? 'F' : 'D', b = popD(d), a = popD(d);
+          push(isU(a) || isU(b) ? unk('I') : a < b ? -1 : a > b ? 1 : a == b ? 0 : op === 149 || op === 151 ? -1 : 1); continue; // eslint-disable-line eqeqeq
+        }
         switch (op) {
           case 0: break;
           case 1: push(null); break;
@@ -193,27 +264,24 @@
           case 14: case 15: pushW(op - 14); break;
           case 16: case 17: push(x.val); break;
           case 18: case 19: case 20: {
-            const c = cp[x.cpi]; if (!c) throw new Bail('bad cp');
-            if (c.tag === 8) push(c.v); else if (c.tag === 3 || c.tag === 4) push(c.v);
-            else if (c.tag === 5 || c.tag === 6) pushW(c.v);
-            else if (c.tag === 7) push({ CLS: c.name }); else throw new Bail('ldc of unsupported constant');
+            const c = cp[x.cpi]; if (!c) throw new Bail('bad constant');
+            switch (c.tag) {
+              case 3: case 4: case 8: push(c.v); break; case 5: case 6: pushW(c.v); break;
+              case 7: push(this.clsObj(c.name)); break; case 16: push({ MT: c.desc }); break; case 15: push(this.handleOf(c)); break; case 17: pushD(this.condy(cf, c), c.desc); break;
+              default: throw new Bail('unsupported constant');
+            }
             break;
           }
-          case 21: case 23: case 25: push(locals[x.idx]); break;
-          case 22: case 24: pushW(locals[x.idx]); break;
-          case 26: case 27: case 28: case 29: case 34: case 35: case 36: case 37: case 42: case 43: case 44: case 45: push(locals[x.idx]); break;
-          case 30: case 31: case 32: case 33: case 38: case 39: case 40: case 41: pushW(locals[x.idx]); break;
-          case 46: case 48: case 50: case 51: case 52: case 53: { const ix = pop(), a = pop(); push(this.aget(a, ix)); break; }
-          case 47: case 49: { const ix = pop(), a = pop(); pushW(this.aget(a, ix)); break; }
-          case 54: case 56: case 58: locals[x.idx] = pop(); break;
-          case 55: case 57: locals[x.idx] = popW(); break;
-          case 59: case 60: case 61: case 62: case 67: case 68: case 69: case 70: case 75: case 76: case 77: case 78: locals[x.idx] = pop(); break;
-          case 63: case 64: case 65: case 66: case 71: case 72: case 73: case 74: locals[x.idx] = popW(); break;
+          case 21: case 23: case 25: case 26: case 27: case 28: case 29: case 34: case 35: case 36: case 37: case 42: case 43: case 44: case 45: push(locals[x.idx]); break;
+          case 22: case 24: case 30: case 31: case 32: case 33: case 38: case 39: case 40: case 41: pushW(locals[x.idx]); break;
+          case 46: case 48: case 50: case 51: case 52: case 53: { const ix = pop(), a = pop(); push(this.aget(a, ix, op)); break; }
+          case 47: case 49: { const ix = pop(), a = pop(); pushW(this.aget(a, ix, op)); break; }
+          case 54: case 56: case 58: case 59: case 60: case 61: case 62: case 67: case 68: case 69: case 70: case 75: case 76: case 77: case 78: locals[x.idx] = pop(); break;
+          case 55: case 57: case 63: case 64: case 65: case 66: case 71: case 72: case 73: case 74: locals[x.idx] = popW(); break;
           case 79: case 81: case 83: case 84: case 85: case 86: {
-            const v = pop(), ix = pop(), a = pop();
-            let w = v;
-            if (op === 84) w = (v << 24) >> 24; else if (op === 85) w = v & 0xffff; else if (op === 86) w = (v << 16) >> 16; else if (op === 79) w = v | 0; else if (op === 81) w = Math.fround(v);
-            this.aset(a, ix, w); break;
+            let v = pop(); const ix = pop(), a = pop();
+            if (typeof v === 'number') { if (op === 84) v = b8(v); else if (op === 85) v &= 0xffff; else if (op === 86) v = (v << 16) >> 16; }
+            this.aset(a, ix, v); break;
           }
           case 80: case 82: { const v = popW(), ix = pop(), a = pop(); this.aset(a, ix, v); break; }
           case 87: pop(); break;
@@ -225,345 +293,237 @@
           case 93: { const a = pop(), b = pop(), c = pop(); push(b); push(a); push(c); push(b); push(a); break; }
           case 94: { const a = pop(), b = pop(), c = pop(), d = pop(); push(b); push(a); push(d); push(c); push(b); push(a); break; }
           case 95: { const a = pop(), b = pop(); push(a); push(b); break; }
-          // int arithmetic
-          case 96: { const b = pop(), a = pop(); push((a + b) | 0); break; }
-          case 100: { const b = pop(), a = pop(); push((a - b) | 0); break; }
-          case 104: { const b = pop(), a = pop(); push(Math.imul(a, b)); break; }
-          case 108: { const b = pop(), a = pop(); if (b === 0) throw new Bail('div by zero'); push((a / b) | 0); break; }
-          case 112: { const b = pop(), a = pop(); if (b === 0) throw new Bail('div by zero'); push((a % b) | 0); break; }
-          case 116: push((-pop()) | 0); break;
-          case 120: { const b = pop(), a = pop(); push(a << (b & 31)); break; }
-          case 122: { const b = pop(), a = pop(); push(a >> (b & 31)); break; }
-          case 124: { const b = pop(), a = pop(); push((a >>> (b & 31)) | 0); break; }
-          case 126: { const b = pop(), a = pop(); push(a & b); break; }
-          case 128: { const b = pop(), a = pop(); push(a | b); break; }
-          case 130: { const b = pop(), a = pop(); push(a ^ b); break; }
-          // long arithmetic
-          case 97: { const b = popW(), a = popW(); pushW(L(a + b)); break; }
-          case 101: { const b = popW(), a = popW(); pushW(L(a - b)); break; }
-          case 105: { const b = popW(), a = popW(); pushW(L(a * b)); break; }
-          case 109: { const b = popW(), a = popW(); if (b === 0n) throw new Bail('div by zero'); pushW(L(a / b)); break; }
-          case 113: { const b = popW(), a = popW(); if (b === 0n) throw new Bail('div by zero'); pushW(L(a % b)); break; }
-          case 117: pushW(L(-popW())); break;
-          case 121: { const b = pop(), a = popW(); pushW(L(a << BigInt(b & 63))); break; }
-          case 123: { const b = pop(), a = popW(); pushW(L(a >> BigInt(b & 63))); break; }
-          case 125: { const b = pop(), a = popW(); pushW(L(BigInt.asUintN(64, a) >> BigInt(b & 63))); break; }
-          case 127: { const b = popW(), a = popW(); pushW(L(a & b)); break; }
-          case 129: { const b = popW(), a = popW(); pushW(L(a | b)); break; }
-          case 131: { const b = popW(), a = popW(); pushW(L(a ^ b)); break; }
-          // float/double
-          case 98: { const b = pop(), a = pop(); push(Math.fround(a + b)); break; }
-          case 99: { const b = popW(), a = popW(); pushW(a + b); break; }
-          case 102: { const b = pop(), a = pop(); push(Math.fround(a - b)); break; }
-          case 103: { const b = popW(), a = popW(); pushW(a - b); break; }
-          case 106: { const b = pop(), a = pop(); push(Math.fround(a * b)); break; }
-          case 107: { const b = popW(), a = popW(); pushW(a * b); break; }
-          case 110: { const b = pop(), a = pop(); push(Math.fround(a / b)); break; }
-          case 111: { const b = popW(), a = popW(); pushW(a / b); break; }
-          case 114: { const b = pop(), a = pop(); push(Math.fround(a % b)); break; }
-          case 115: { const b = popW(), a = popW(); pushW(a % b); break; }
-          case 118: push(-pop()); break;
-          case 119: pushW(-popW()); break;
-          case 132: locals[x.idx] = (locals[x.idx] + x.inc) | 0; break;
-          case 133: pushW(BigInt(pop())); break;
-          case 134: push(Math.fround(pop())); break;
-          case 135: pushW(pop()); break;
-          case 136: push(Number(BigInt.asIntN(32, popW()))); break;
-          case 137: push(Math.fround(Number(popW()))); break;
-          case 138: pushW(Number(popW())); break;
-          case 139: case 142: { const v = op === 139 ? pop() : popW(); push(Number.isNaN(v) ? 0 : v >= 2147483647 ? 2147483647 : v <= -2147483648 ? -2147483648 : Math.trunc(v)); break; }
-          case 140: case 143: { const v = op === 140 ? pop() : popW(); pushW(Number.isNaN(v) ? 0n : L(BigInt(Math.trunc(Math.max(Math.min(v, 9.2e18), -9.2e18))))); break; }
-          case 141: pushW(pop()); break;
-          case 144: push(Math.fround(popW())); break;
-          case 145: push((pop() << 24) >> 24); break;
-          case 146: push(pop() & 0xffff); break;
-          case 147: push((pop() << 16) >> 16); break;
-          case 148: { const b = popW(), a = popW(); push(a < b ? -1 : a > b ? 1 : 0); break; }
-          case 149: case 150: { const b = pop(), a = pop(); push(Number.isNaN(a) || Number.isNaN(b) ? (op === 149 ? -1 : 1) : a < b ? -1 : a > b ? 1 : 0); break; }
-          case 151: case 152: { const b = popW(), a = popW(); push(Number.isNaN(a) || Number.isNaN(b) ? (op === 151 ? -1 : 1) : a < b ? -1 : a > b ? 1 : 0); break; }
-          case 153: if (pop() === 0) jump(x.target); break;
-          case 154: if (pop() !== 0) jump(x.target); break;
-          case 155: if (pop() < 0) jump(x.target); break;
-          case 156: if (pop() >= 0) jump(x.target); break;
-          case 157: if (pop() > 0) jump(x.target); break;
-          case 158: if (pop() <= 0) jump(x.target); break;
-          case 159: { const b = pop(), a = pop(); if (a === b) jump(x.target); break; }
-          case 160: { const b = pop(), a = pop(); if (a !== b) jump(x.target); break; }
-          case 161: { const b = pop(), a = pop(); if (a < b) jump(x.target); break; }
-          case 162: { const b = pop(), a = pop(); if (a >= b) jump(x.target); break; }
-          case 163: { const b = pop(), a = pop(); if (a > b) jump(x.target); break; }
-          case 164: { const b = pop(), a = pop(); if (a <= b) jump(x.target); break; }
-          case 165: { const b = pop(), a = pop(); if (a === b) jump(x.target); break; }
-          case 166: { const b = pop(), a = pop(); if (a !== b) jump(x.target); break; }
+          case 116: { const a = pop(); push(isU(a) ? a : (-a) | 0); break; }
+          case 118: { const a = pop(); push(isU(a) ? a : -a); break; }
+          case 117: { const a = popW(); pushW(isU(a) ? a : L(-a)); break; }
+          case 119: { const a = popW(); pushW(isU(a) ? a : -a); break; }
+          case 132: { const v = locals[x.idx]; locals[x.idx] = typeof v === 'number' ? (v + x.inc) | 0 : unk('I'); break; }
+          case 153: if (num(pop()) === 0) jump(x.target); break;
+          case 154: if (num(pop()) !== 0) jump(x.target); break;
+          case 155: if (num(pop()) < 0) jump(x.target); break;
+          case 156: if (num(pop()) >= 0) jump(x.target); break;
+          case 157: if (num(pop()) > 0) jump(x.target); break;
+          case 158: if (num(pop()) <= 0) jump(x.target); break;
+          case 159: case 160: case 161: case 162: case 163: case 164: {
+            const b = num(pop()), a = num(pop());
+            if (op === 159 ? a === b : op === 160 ? a !== b : op === 161 ? a < b : op === 162 ? a >= b : op === 163 ? a > b : a <= b) jump(x.target); break;
+          }
+          case 165: case 166: {
+            const b = pop(), a = pop(); let same = a === b;
+            if (!same && (isU(a) || isU(b))) { const o = isU(a) ? b : a, u = isU(a) ? a : b; if (!(o === null && u.nn)) throw new Bail('branch on an unknown value'); }
+            if (same === (op === 165)) jump(x.target); break;
+          }
           case 167: case 200: jump(x.target); break;
-          case 170: case 171: { const k = pop(); const c = x.cases.find(c => c.key === k); jump(c ? c.target : x.def); break; }
+          case 168: case 201: push({ RET: i }); jump(x.target); break;
+          case 169: { const r = locals[x.idx]; if (!r || r.RET === undefined) throw new Bail('bad ret'); i = r.RET; break; }
+          case 170: case 171: { const t = x.map.get(num(pop())); jump(t !== undefined ? t : x.def); break; }
           case 172: case 174: case 176: return pop();
           case 173: case 175: return popW();
           case 177: return undefined;
-          case 178: { const r = cp[x.cpi]; const v = this.getStatic(r.owner, r.name, r.desc); if (isWideD(r.desc)) pushW(v); else push(v); break; }
-          case 179: { const r = cp[x.cpi]; const v = isWideD(r.desc) ? popW() : pop(); this.putStatic(r.owner, r.name, v); break; }
-          case 180: { const r = cp[x.cpi]; const o = pop(); if (!o || !o.OBJ) throw new Bail('getfield on unsupported object'); const v = r.name in o.f ? o.f[r.name] : (r.desc === 'J' ? 0n : r.desc.length === 1 ? 0 : null); if (isWideD(r.desc)) pushW(v); else push(v); break; }
-          case 181: { const r = cp[x.cpi]; const v = isWideD(r.desc) ? popW() : pop(); const o = pop(); if (!o || !o.OBJ) throw new Bail('putfield on unsupported object'); o.f[r.name] = v; break; }
+          case 178: { const r = cp[x.cpi]; pushD(this.getStatic(r.owner, r.name, r.desc), r.desc); break; }
+          case 179: { const r = cp[x.cpi]; this.putStatic(r.owner, r.name, r.desc, popD(r.desc), cf.name + ':' + x.pc); break; }
+          case 180: {
+            const r = cp[x.cpi], o = pop(), k = r.name + ':' + r.desc; if (o === null) throw this.jthrow(NPE);
+            pushD(o && o.f && !(o.unkf && !(k in o.f)) ? (k in o.f ? o.f[k] : zero(r.desc)) : unk(r.desc), r.desc); break;
+          }
+          case 181: { const r = cp[x.cpi], v = popD(r.desc), o = pop(); if (o === null) throw this.jthrow(NPE); if (o && o.f) o.f[r.name + ':' + r.desc] = v; break; }
           case 182: case 183: case 184: case 185: {
-            const r = cp[x.cpi]; const pd = parseMethodDesc(r.desc);
-            const args = new Array(pd.args.length);
-            for (let k = pd.args.length - 1; k >= 0; k--) args[k] = isWideD(pd.args[k]) ? popW() : pop();
-            const self = op === 184 ? null : pop();
-            const v = this.call(op, r.owner, r.name, r.desc, self, args);
-            if (self && self.NEWSTR && self.done) {
+            const r = cp[x.cpi], pd = x.pd || (x.pd = parseMethodDesc(r.desc)), args = popArgs(pd.args), self = op === 184 ? null : pop();
+            fr.i = i; const v = this.call(op, r.owner, r.name, r.desc, self, args);
+            if (self && self.NEWSTR && self.done) { // `new String(...)`: swap the placeholder for the finished value
               for (let k = 0; k < st.length; k++) if (st[k] === self) st[k] = self.val;
               for (let k = 0; k < locals.length; k++) if (locals[k] === self) locals[k] = self.val;
             }
-            if (pd.ret !== 'V') { if (isWideD(pd.ret)) pushW(v); else push(v); }
-            break;
+            pushD(v, pd.ret); break;
           }
-          case 186: {
-            const r = cp[x.cpi]; const bsms = cf.attrs.BootstrapMethods; const bsm = bsms && bsms[r.bsm];
-            const h = bsm && cp[bsm.ref]; const href = h && h.ref;
-            if (!href || href.owner !== 'java/lang/invoke/StringConcatFactory') throw new Bail('invokedynamic');
-            const pd = parseMethodDesc(r.desc); const args = new Array(pd.args.length);
-            for (let k = pd.args.length - 1; k >= 0; k--) args[k] = isWideD(pd.args[k]) ? popW() : pop();
-            const recipeC = cp[bsm.args[0]]; const recipe = recipeC ? recipeC.v : null;
-            let out = '', ai = 0, ci = 1;
-            if (href.name === 'makeConcatWithConstants' && recipe != null) {
-              for (const ch of recipe) {
-                if (ch === '\u0001') { const d = pd.args[ai]; const v = args[ai++]; out += d === 'C' ? String.fromCharCode(v) : d === 'Z' ? (v ? 'true' : 'false') : jstr(v); }
-                else if (ch === '\u0002') { const c = cp[bsm.args[ci++]]; out += c ? String(c.v) : ''; }
-                else out += ch;
-              }
-            } else { args.forEach((v, k) => { const d = pd.args[k]; out += d === 'C' ? String.fromCharCode(v) : jstr(v); }); }
-            push(out); break;
+          case 186: { const r = cp[x.cpi], pd = x.pd || (x.pd = parseMethodDesc(r.desc)); pushD(this.indy(cf, r, pd, popArgs(pd.args)), pd.ret); break; }
+          case 187: { const n = cp[x.cpi].name; if (this.provider(n)) { this.initClass(n); push({ OBJ: n, f: Object.create(null) }); } else push(J.alloc(this, n)); break; }
+          case 188: case 189: {
+            const n = pop(), t = op === 188 ? x.atype : c2d(cp[x.cpi].name); if (isU(n)) { push(unkObj('[' + t)); break; }
+            if (n < 0) throw this.jthrow('java/lang/NegativeArraySizeException'); if (n > 1 << 22) throw new Bail('array size');
+            push(arr(t, new Array(n).fill(zero(t)))); break;
           }
-          case 187: { const r = cp[x.cpi]; push(this.newObj(r.name)); break; }
-          case 188: { const n = pop(); if (n < 0 || n > 1 << 22) throw new Bail('array size'); push(arr(x.atype, new Array(n).fill(x.atype === 'J' ? 0n : 0))); break; }
-          case 189: { const n = pop(); if (n < 0 || n > 1 << 22) throw new Bail('array size'); const r = cp[x.cpi]; push(arr('L' + r.name + ';', new Array(n).fill(null))); break; }
-          case 190: { const a = pop(); if (!a || !a.A) throw new Bail('arraylength on non-array'); push(a.d.length); break; }
-          case 191: throw new Bail('athrow');
-          case 192: { const v = pop(); push(v); break; }
-          case 193: { const v = pop(); const r = cp[x.cpi]; push(v == null ? 0 : (r.name === 'java/lang/String' ? (typeof v === 'string' ? 1 : 0) : (v.OBJ === r.name ? 1 : 0))); break; }
+          case 190: { const a = pop(); if (a === null) throw this.jthrow(NPE); push(a && a.A ? a.d.length : unk('I')); break; }
+          case 191: { const e = pop(); if (e === null) throw this.jthrow(NPE); if (isU(e)) throw new Bail('threw an unknown exception'); throw { JT: e }; }
+          case 192: break;
+          case 193: { const v = pop(); push(this.instOf(v, cp[x.cpi].name)); break; }
           case 194: case 195: pop(); break;
           case 197: {
-            const dims = []; for (let k = 0; k < x.dims; k++) dims.unshift(pop());
-            const desc = cp[x.cpi].name;
-            const mk = (lvl, d) => { const n = dims[lvl]; const et = d.slice(1); return arr(et, Array.from({ length: n }, () => lvl + 1 < dims.length ? mk(lvl + 1, et) : (et === 'J' ? 0n : et.length === 1 ? 0 : null))); };
-            push(mk(0, desc)); break;
+            const dims = []; for (let k = 0; k < x.dims; k++) dims.unshift(num(pop())); if (dims.reduce((a, b) => a * b, 1) > 1 << 22) throw new Bail('array size');
+            const mk = (l, d) => { const et = d.slice(1); return arr(et, Array.from({ length: dims[l] }, () => l + 1 < dims.length ? mk(l + 1, et) : zero(et))); };
+            push(mk(0, cp[x.cpi].name)); break;
           }
-          case 198: if (pop() == null) jump(x.target); break;
-          case 199: if (pop() != null) jump(x.target); break;
+          case 198: case 199: { const v = pop(); if (isU(v) && !v.nn) throw new Bail('branch on an unknown value'); if ((v === null || v === undefined) === (op === 198)) jump(x.target); break; }
           default: throw new Bail('unsupported opcode ' + x.name);
         }
       }
     }
 
-    aget(a, ix) {
-      if (!a || !a.A) throw new Bail('array load on non-array');
-      if (ix < 0 || ix >= a.d.length) throw new Bail('array index out of bounds');
-      return a.d[ix];
+    aget(a, ix, op) {
+      if (a === null) throw this.jthrow(NPE);
+      const t = a && a.A ? a.t : a && a.d && a.d[0] === '[' ? a.d.slice(1) : 'IJFDLBCS'[op - 46].replace('L', 'Ljava/lang/Object;');
+      if (!a || !a.A || isU(ix)) return unk(t);
+      if (ix < 0 || ix >= a.d.length) throw this.jthrow(AIOOBE);
+      const v = a.d[ix]; return v === undefined || (a.taint && v === zero(t)) ? unk(t) : v;
     }
     aset(a, ix, v) {
-      if (!a || !a.A) throw new Bail('array store on non-array');
-      if (ix < 0 || ix >= a.d.length) throw new Bail('array index out of bounds');
+      if (a === null) throw this.jthrow(NPE);
+      if (!a || !a.A) return;
+      if (isU(ix)) { a.taint = true; return; }
+      if (ix < 0 || ix >= a.d.length) throw this.jthrow(AIOOBE);
       a.d[ix] = v;
     }
 
-    getStatic(owner, name, desc) {
-      if (owner === 'java/nio/charset/StandardCharsets') return { CHARSET: name.replace('_', '-') };
-      if (owner === 'java/lang/Boolean' && (name === 'TRUE' || name === 'FALSE')) return { BOX: 'Z', v: name === 'TRUE' ? 1 : 0 };
-      const s = this.initClass(owner);
-      if (s.state === 'failed') throw new Bail('static init of ' + owner + ' failed');
-      if (!(name in s.fields)) {
-        // inherited static
-        const cf = this.provider(owner);
-        if (cf && cf.superName && this.provider(cf.superName)) return this.getStatic(cf.superName, name, desc);
-        throw new Bail('unknown static ' + owner + '.' + name);
+    call(op, owner, name, desc, self, a) {
+      if (op !== 184 && (self === null || self === undefined)) throw this.jthrow(NPE);
+      if (op === 184) { const t = this.methodOf(owner, name, desc); if (t) { this.initClass(t.cf.name); return this.invoke(t.cf, t.m, a, null); } }
+      else if (self.LAM) return this.callLambda(self, a, desc);
+      else if (self.OBJ) {
+        const t = this.methodOf(op === 183 ? owner : self.OBJ, name, desc);
+        if (t && t.m.code) return this.invoke(t.cf, t.m, a, self);
+        owner = this.libBase(op === 183 ? owner : self.OBJ) || owner;
       }
-      return s.fields[name];
+      if (isU(self)) { this.escape(a); return this.unkRet(desc); }
+      const h = J.handler(self, self && this.typeOf(self), owner);
+      let v = h ? h(this, name, desc, self, a, owner) : NOSUP;
+      if (v === NOSUP && self && !isU(self)) v = J.objectHandler(this, name, desc, self, a);
+      if (v !== NOSUP) return v;
+      this.escape(a); if (name === '<init>') { if (self.OBJ) self.unkf = true; return undefined; }
+      return this.unkRet(desc);
     }
-    putStatic(owner, name, v) {
-      const s = this.initClass(owner);
-      s.fields[name] = v;
-    }
-    newObj(cls) {
-      switch (cls) {
-        case 'java/lang/StringBuilder': case 'java/lang/StringBuffer': return { SB: true, s: '', uninit: true };
-        case 'java/lang/String': return { NEWSTR: true };
-        case 'java/lang/Exception': case 'java/lang/Throwable': case 'java/lang/RuntimeException': case 'java/lang/Error':
-          return { THROW: cls, trace: this.frames.map(f => ({ STE: true, c: f.cls, m: f.m })) };
-        case 'java/lang/Object': return { OBJ: 'java/lang/Object', f: {} };
-        case 'java/lang/Integer': case 'java/lang/Character': case 'java/lang/Byte': case 'java/lang/Short': case 'java/lang/Long': return { BOX: cls[10], v: 0 };
-      }
-      if (this.provider(cls)) { this.initClass(cls); return { OBJ: cls, f: {} }; }
-      throw new Bail('new ' + cls);
+    escape(a) { for (const v of a) if (v && v.A && v.t.length === 1) v.taint = true; } // an unknown callee may have written to it
+    unkRet(desc) { const r = desc.slice(desc.indexOf(')') + 1); return r === 'V' ? undefined : unk(r); }
+    callLambda(l, a, desc) {
+      if (!l || !l.LAM) return this.unkRet(desc);
+      const ref = l.LAM.ref, pd = parseMethodDesc(ref.desc), want = /^[678]$/.test(l.LAM.kind) && l.LAM.kind !== 7 ? pd.args : ['L;'].concat(pd.args);
+      const v = this.invokeRef(l.LAM, l.cap.concat(a).map((x, i) => want[i] && want[i].length === 1 ? unbox(x) : x));
+      return this.conv(v, pd.ret, desc.slice(desc.indexOf(')') + 1));
     }
 
-    call(op, owner, name, desc, self, a) {
-      // Jar-local code first
-      if (this.provider(owner) && !owner.startsWith('java/')) {
-        if (op === 184) { this.initClass(owner); const t = this.methodOf(owner, name, desc); if (!t) throw new Bail('missing ' + owner + '.' + name); return this.invoke(t.cf, t.m, a, null); }
-        if (self && self.OBJ) {
-          const t = this.methodOf(op === 183 ? owner : self.OBJ, name, desc) || this.methodOf(owner, name, desc);
-          if (!t) { if (name === '<init>') return undefined; throw new Bail('missing method ' + name); }
-          return this.invoke(t.cf, t.m, a, self);
-        }
-      }
-      const s0 = a[0];
-      switch (owner) {
-        case 'java/lang/Object':
-          if (name === '<init>') return undefined;
-          if (name === 'getClass' && self && self.OBJ) return { CLS: self.OBJ };
-          if (name === 'hashCode' && typeof self === 'string') return jhash(self);
-          break;
-        case 'java/lang/String': {
-          if (name === '<init>') {
-            let v;
-            if (desc === '()V') v = '';
-            else if (desc === '([C)V') v = String.fromCharCode.apply(null, s0.d.map(c => c & 0xffff));
-            else if (desc === '([CII)V') v = String.fromCharCode.apply(null, s0.d.slice(a[1], a[1] + a[2]));
-            else if (desc === '([B)V') v = dec(s0.d);
-            else if (desc === '([BLjava/lang/String;)V') v = dec(s0.d, a[1]);
-            else if (desc === '([BLjava/nio/charset/Charset;)V') v = dec(s0.d, a[1].CHARSET);
-            else if (desc === '([BII)V') v = dec(s0.d, 'UTF-8', a[1], a[2]);
-            else if (desc === '([BIILjava/lang/String;)V') v = dec(s0.d, a[3], a[1], a[2]);
-            else if (desc === '([BIILjava/nio/charset/Charset;)V') v = dec(s0.d, a[3].CHARSET, a[1], a[2]);
-            else if (desc === '(Ljava/lang/String;)V') v = s0;
-            else if (desc === '(Ljava/lang/StringBuilder;)V' || desc === '(Ljava/lang/StringBuffer;)V') v = s0.s;
-            else if (desc === '([III)V') v = String.fromCodePoint.apply(null, s0.d.slice(a[1], a[1] + a[2]));
-            else break;
-            this.replaceUninit(self, v); return undefined;
-          }
-          if (self === null && op !== 184) throw new Bail('NPE');
-          const s = self;
-          switch (name) {
-            case 'length': return s.length;
-            case 'charAt': if (s0 < 0 || s0 >= s.length) throw new Bail('index'); return s.charCodeAt(s0);
-            case 'codePointAt': return s.codePointAt(s0);
-            case 'toCharArray': return arr('C', Array.from({ length: s.length }, (_, i) => s.charCodeAt(i)));
-            case 'getBytes': return arr('B', enc(s, s0 == null ? 'UTF-8' : (typeof s0 === 'string' ? s0 : s0.CHARSET)));
-            case 'intern': case 'toString': case 'strip': return name === 'strip' ? s.trim() : s;
-            case 'trim': return s.trim();
-            case 'hashCode': return jhash(s);
-            case 'equals': return s === s0 ? 1 : 0;
-            case 'equalsIgnoreCase': return typeof s0 === 'string' && s.toLowerCase() === s0.toLowerCase() ? 1 : 0;
-            case 'isEmpty': return s.length ? 0 : 1;
-            case 'substring': return desc === '(I)Ljava/lang/String;' ? s.substring(s0) : s.substring(s0, a[1]);
-            case 'indexOf': return typeof s0 === 'number' ? s.indexOf(String.fromCharCode(s0), a[1] || 0) : s.indexOf(s0, a[1] || 0);
-            case 'lastIndexOf': return typeof s0 === 'number' ? s.lastIndexOf(String.fromCharCode(s0)) : s.lastIndexOf(s0);
-            case 'concat': return s + s0;
-            case 'replace': return typeof s0 === 'number' ? s.split(String.fromCharCode(s0)).join(String.fromCharCode(a[1])) : s.split(jstr(s0)).join(jstr(a[1]));
-            case 'toUpperCase': return s.toUpperCase();
-            case 'toLowerCase': return s.toLowerCase();
-            case 'startsWith': return s.startsWith(s0) ? 1 : 0;
-            case 'endsWith': return s.endsWith(s0) ? 1 : 0;
-            case 'contains': return s.includes(jstr(s0)) ? 1 : 0;
-            case 'repeat': return s.repeat(s0);
-            case 'valueOf': case 'copyValueOf':
-              if (desc.startsWith('([C')) return String.fromCharCode.apply(null, desc === '([C)Ljava/lang/String;' ? s0.d : s0.d.slice(a[1], a[1] + a[2]));
-              if (desc === '(C)Ljava/lang/String;') return String.fromCharCode(s0);
-              if (desc === '(Z)Ljava/lang/String;') return s0 ? 'true' : 'false';
-              return jstr(s0);
-          }
-          break;
-        }
-        case 'java/lang/StringBuilder': case 'java/lang/StringBuffer': {
-          const sb = self;
-          if (name === '<init>') { sb.uninit = false; if (desc === '(Ljava/lang/String;)V' || desc === '(Ljava/lang/CharSequence;)V') sb.s = jstr(s0); return undefined; }
-          switch (name) {
-            case 'append': {
-              const d = parseMethodDesc(desc).args[0];
-              if (d === 'C') sb.s += String.fromCharCode(s0);
-              else if (d === 'Z') sb.s += s0 ? 'true' : 'false';
-              else if (d === '[C') sb.s += String.fromCharCode.apply(null, s0.d);
-              else if (d === 'F' || d === 'D') sb.s += Number.isInteger(s0) ? s0.toFixed(1) : String(s0);
-              else sb.s += jstr(s0);
-              return sb;
-            }
-            case 'toString': return sb.s;
-            case 'length': return sb.s.length;
-            case 'charAt': return sb.s.charCodeAt(s0);
-            case 'reverse': sb.s = Array.from(sb.s).reverse().join(''); return sb;
-            case 'setCharAt': sb.s = sb.s.slice(0, s0) + String.fromCharCode(a[1]) + sb.s.slice(s0 + 1); return undefined;
-            case 'deleteCharAt': sb.s = sb.s.slice(0, s0) + sb.s.slice(s0 + 1); return sb;
-            case 'insert': sb.s = sb.s.slice(0, s0) + (parseMethodDesc(desc).args[1] === 'C' ? String.fromCharCode(a[1]) : jstr(a[1])) + sb.s.slice(s0); return sb;
-            case 'setLength': sb.s = sb.s.length > s0 ? sb.s.slice(0, s0) : sb.s + '\0'.repeat(s0 - sb.s.length); return undefined;
-            case 'indexOf': return sb.s.indexOf(s0);
-          }
-          break;
-        }
-        case 'java/lang/Integer': case 'java/lang/Long': case 'java/lang/Character': case 'java/lang/Byte': case 'java/lang/Short': case 'java/lang/Boolean': {
-          switch (name) {
-            case 'parseInt': { const v = parseInt(s0, a[1] || 10); if (Number.isNaN(v)) throw new Bail('NumberFormat'); return v | 0; }
-            case 'parseLong': { try { return L(BigInt(s0)); } catch (e) { throw new Bail('NumberFormat'); } }
-            case 'valueOf': if (typeof s0 === 'string') { const v = parseInt(s0, a[1] || 10); return { BOX: owner[10], v }; } return { BOX: owner[10], v: s0 };
-            case 'intValue': case 'charValue': case 'byteValue': case 'longValue': case 'shortValue': case 'booleanValue': return self.v;
-            case 'toString': return op === 184 ? (owner === 'java/lang/Character' ? String.fromCharCode(s0) : (a.length > 1 ? s0.toString(a[1]) : String(s0))) : jstr(self);
-            case 'toHexString': return (s0 >>> 0).toString(16);
-            case 'toBinaryString': return (s0 >>> 0).toString(2);
-            case 'reverse': { let v = s0 >>> 0, r = 0; for (let k = 0; k < 32; k++) { r = (r << 1) | (v & 1); v >>>= 1; } return r | 0; }
-            case 'rotateLeft': return (s0 << a[1]) | (s0 >>> (32 - a[1]));
-            case 'rotateRight': return (s0 >>> a[1]) | (s0 << (32 - a[1]));
-            case 'bitCount': { let v = s0 >>> 0, c = 0; while (v) { c += v & 1; v >>>= 1; } return c; }
-            case 'isDigit': return /\d/.test(String.fromCharCode(s0)) ? 1 : 0;
-            case 'isLetter': return /\p{L}/u.test(String.fromCharCode(s0)) ? 1 : 0;
-            case 'toUpperCase': return String.fromCharCode(s0).toUpperCase().charCodeAt(0);
-            case 'toLowerCase': return String.fromCharCode(s0).toLowerCase().charCodeAt(0);
-            case 'hashCode': return self && self.BOX ? self.v : s0;
-          }
-          break;
-        }
-        case 'java/lang/Math': case 'java/lang/StrictMath':
-          switch (name) {
-            case 'abs': return desc[1] === 'J' ? (s0 < 0n ? -s0 : s0) : Math.abs(s0) | (desc[1] === 'I' ? 0 : 0);
-            case 'max': return s0 > a[1] ? s0 : a[1];
-            case 'min': return s0 < a[1] ? s0 : a[1];
-            case 'floorMod': return ((s0 % a[1]) + a[1]) % a[1];
-          }
-          break;
-        case 'java/lang/System':
-          if (name === 'arraycopy') { const [src, sp, dst, dp, n] = a; if (!src || !dst || !src.A || !dst.A) throw new Bail('arraycopy'); const tmp = src.d.slice(sp, sp + n); for (let k = 0; k < n; k++) dst.d[dp + k] = tmp[k]; return undefined; }
-          if (name === 'identityHashCode') return 0;
-          break;
-        case 'java/util/Arrays':
-          if (name === 'copyOf') return arr(s0.t, Array.from({ length: a[1] }, (_, k) => k < s0.d.length ? s0.d[k] : 0));
-          if (name === 'copyOfRange') return arr(s0.t, s0.d.slice(a[1], a[2]));
-          if (name === 'fill' && desc.endsWith('V') && a.length === 2) { s0.d.fill(a[1]); return undefined; }
-          break;
-        case 'java/util/Base64':
-          if (name === 'getDecoder' || name === 'getMimeDecoder' || name === 'getUrlDecoder') return { B64D: true };
-          if (name === 'getEncoder' || name === 'getUrlEncoder') return { B64E: true };
-          break;
-        case 'java/util/Base64$Decoder':
-          if (name === 'decode') return arr('B', b64decode(typeof s0 === 'string' ? s0 : dec(s0.d, 'ISO-8859-1')));
-          break;
-        case 'java/util/Base64$Encoder':
-          if (name === 'encodeToString') return b64encode(s0.d);
-          if (name === 'encode') return arr('B', enc(b64encode(s0.d), 'ISO-8859-1'));
-          break;
-        case 'java/nio/charset/Charset':
-          if (name === 'forName') return { CHARSET: s0 };
-          if (name === 'defaultCharset') return { CHARSET: 'UTF-8' };
-          break;
-        case 'java/lang/Thread':
-          if (name === 'currentThread') return { THREAD: true };
-          if (name === 'getStackTrace') return arr('Ljava/lang/StackTraceElement;', [{ STE: true, c: 'java.lang.Thread', m: 'getStackTrace' }].concat(this.frames.map(f => ({ STE: true, c: f.cls.replace(/\//g, '.'), m: f.m }))));
-          break;
-        case 'java/lang/Throwable': case 'java/lang/Exception': case 'java/lang/RuntimeException': case 'java/lang/Error':
-          if (name === '<init>') { self.trace = this.frames.map(f => ({ STE: true, c: f.cls.replace(/\//g, '.'), m: f.m })); return undefined; }
-          if (name === 'getStackTrace') return arr('Ljava/lang/StackTraceElement;', self.trace.slice());
-          break;
-        case 'java/lang/StackTraceElement':
-          if (name === 'getClassName') return self.c;
-          if (name === 'getMethodName') return self.m;
-          if (name === 'getLineNumber') return -1;
-          break;
-        case 'java/lang/Class':
-          if (name === 'getName' || name === 'getTypeName') return self.CLS.replace(/\//g, '.');
-          if (name === 'getSimpleName') return self.CLS.slice(self.CLS.lastIndexOf('/') + 1);
-          break;
-      }
-      throw new Bail('unsupported call ' + owner.replace(/\//g, '.') + '.' + name);
+    /* ---------------- method handles ---------------- */
+
+    handleOf(c) { const r = c.ref; return this.direct(c.kind, r.owner, r.name, r.desc); }
+    direct(kind, owner, name, desc) { // kind follows JVMS REF_getField=1 ... REF_invokeInterface=9
+      const rcv = 'L' + owner + ';';
+      const type = kind === 1 ? '(' + rcv + ')' + desc : kind === 2 ? '()' + desc : kind === 3 ? '(' + rcv + desc + ')V' : kind === 4 ? '(' + desc + ')V' : kind === 8 ? desc.replace(/V$/, rcv) : kind === 6 ? desc : '(' + rcv + desc.slice(1);
+      return { MH: true, k: 'direct', kind, ref: { owner, name, desc }, type };
     }
-    replaceUninit(obj, v) { obj.val = v; obj.done = true; }
+    invokeRef(h, args) {
+      const { owner, name, desc } = h.ref;
+      switch (h.kind) {
+        case 1: { const o = args[0], k = name + ':' + desc; return o && o.f && k in o.f ? o.f[k] : unk(desc); }
+        case 2: return this.getStatic(owner, name, desc);
+        case 3: if (args[0] && args[0].f) args[0].f[name + ':' + desc] = args[1]; return undefined;
+        case 4: this.putStatic(owner, name, desc, args[0], 'handle'); return undefined;
+        case 6: return this.call(184, owner, name, desc, null, args);
+        case 8: { const o = this.provider(owner) ? (this.initClass(owner), { OBJ: owner, f: Object.create(null) }) : J.alloc(this, owner); this.call(183, owner, name, desc, o, args); return o.NEWSTR ? o.val : o; }
+        default: return this.call(h.kind === 7 ? 183 : 182, owner, name, desc, args[0], args.slice(1));
+      }
+    }
+    conv(v, from, to) { return !to || !from || from === to ? v : from.length === 1 && to.length > 1 ? box(v, from) : to.length === 1 && to !== 'V' && from.length > 1 ? unbox(v) : v; }
+    invokeMH(h, args) {
+      if (!h || !h.MH) throw new Bail('unknown method handle');
+      const pd = parseMethodDesc(h.type);
+      switch (h.k) {
+        case 'direct':
+          if (this.capture && !this.isDispatcher(h)) throw { CAPTURE: h, args };
+          return this.invokeRef(h, args.map((v, i) => pd.args[i] && pd.args[i].length === 1 ? unbox(v) : v));
+        case 'astype': { const ip = parseMethodDesc(h.t.type); return this.conv(this.invokeMH(h.t, args.map((v, i) => this.conv(v, pd.args[i], ip.args[i]))), ip.ret, pd.ret); }
+        case 'insert': return this.invokeMH(h.t, args.slice(0, h.pos).concat(h.vals, args.slice(h.pos)));
+        case 'drop': return this.invokeMH(h.t, args.slice(0, h.pos).concat(args.slice(h.pos + h.n)));
+        case 'collect': { const fix = parseMethodDesc(h.t.type).args.length - 1, et = h.at.slice(1); return this.invokeMH(h.t, args.slice(0, fix).concat([arr(et, args.slice(fix).map((v, i) => this.conv(v, pd.args[fix + i], et)))])); }
+        case 'spread': { const a = args[args.length - 1]; return this.invokeMH(h.t, args.slice(0, -1).concat(a && a.A ? a.d : [])); }
+        case 'permute': return this.invokeMH(h.t, h.order.map(i => args[i]));
+        case 'const': return h.v;
+        case 'invoker': return this.invokeMH(h.cs.target, args);
+        case 'invoke': return this.invokeMH(args[0], args.slice(1));
+      }
+      throw new Bail('method handle adapter');
+    }
+    /** A handle that resolves other handles (lazy call-site linking) rather than being the final target. */
+    isDispatcher(h) {
+      const r = h.ref; if (!this.provider(r.owner) || h.kind !== 6) return false;
+      return parseMethodDesc(r.desc).args.some(d => d.startsWith('Ljava/lang/invoke/'));
+    }
+
+    bootstrap(cf, r) {
+      const bsm = (cf.attrs.BootstrapMethods || [])[r.bsm], h = bsm && cf.cp[bsm.ref]; if (!h || !h.ref) throw new Bail('bad bootstrap');
+      const arg = i => {
+        const c = cf.cp[i]; if (!c) return null;
+        switch (c.tag) { case 7: return this.clsObj(c.name); case 16: return { MT: c.desc }; case 15: return this.handleOf(c); case 17: return box(this.condy(cf, c), c.desc); case 3: case 4: case 5: case 6: return box(c.v, 'IFJD'[c.tag - 3]); }
+        return c.v;
+      };
+      return { h, args: bsm.args.map(arg) };
+    }
+    runBootstrap(cf, r, b, type) {
+      const bd = parseMethodDesc(b.h.ref.desc).args, n = bd.length; let a = [{ LOOKUP: cf.name }, r.name, type].concat(b.args);
+      if (n && bd[n - 1][0] === '[' && !(a.length === n && a[n - 1] && a[n - 1].A)) a = a.slice(0, n - 1).concat([arr(bd[n - 1].slice(1), a.slice(n - 1))]); // varargs bootstrap
+      return this.invokeRef({ kind: b.h.kind, ref: b.h.ref }, a.map((v, i) => bd[i] && bd[i].length === 1 ? unbox(v) : v));
+    }
+    condy(cf, c) {
+      if (this.condys.has(c)) return this.condys.get(c);
+      const b = this.bootstrap(cf, c), n = b.h.ref.name; let v = unk(c.desc);
+      if (this.provider(b.h.ref.owner)) v = this.conv(this.runBootstrap(cf, c, b, this.clsObj(d2c(c.desc))), parseMethodDesc(b.h.ref.desc).ret, c.desc);
+      else if (b.h.ref.owner === 'java/lang/invoke/ConstantBootstraps') v = n === 'nullConstant' ? null : n === 'primitiveClass' ? this.clsObj(c.name) : n === 'invoke' ? this.conv(this.invokeMH(b.args[0], b.args.slice(1)), parseMethodDesc(b.args[0].type).ret, c.desc) : v;
+      this.condys.set(c, v); return v;
+    }
+    indy(cf, r, pd, args) {
+      const b = this.bootstrap(cf, r), o = b.h.ref.owner;
+      if (o === 'java/lang/invoke/StringConcatFactory') {
+        if (args.some(isU)) return unkObj(pd.ret);
+        const one = k => pd.args[k].length === 1 ? fmtPrim(args[k], pd.args[k]) : jstr(args[k]); let out = '', ai = 0, ci = 1;
+        if (b.h.ref.name === 'makeConcatWithConstants') for (const ch of String(b.args[0])) out += ch === '\u0001' ? one(ai++) : ch === '\u0002' ? jstr(b.args[ci++]) : ch;
+        else args.forEach((_, k) => { out += one(k); });
+        return out;
+      }
+      if (o === 'java/lang/invoke/LambdaMetafactory') return { LAM: b.args[1], cap: args };
+      if (!this.provider(o)) return unk(pd.ret);
+      let cs = this.sites.get(r);
+      if (!cs) { cs = this.runBootstrap(cf, r, b, { MT: r.desc }); if (!cs || !cs.CS || !cs.target) throw new Bail('call site not resolved'); this.sites.set(r, cs); }
+      return this.conv(this.invokeMH(cs.target, args), parseMethodDesc(cs.target.type).ret, pd.ret);
+    }
+
+    /** Peel adapters off a handle, tracking which incoming argument feeds which parameter. */
+    peel(h, map) {
+      for (let g = 0; h && g < 60; g++) switch (h.k) {
+        case 'astype': h = h.t; break;
+        case 'drop': map = map.slice(0, h.pos).concat(map.slice(h.pos + h.n)); h = h.t; break;
+        case 'insert': map = map.slice(0, h.pos).concat(h.vals.map(v => ({ v })), map.slice(h.pos)); h = h.t; break;
+        case 'permute': map = h.order.map(i => map[i]); h = h.t; break;
+        case 'invoker': h = h.cs.target; break;
+        default: return { h, map };
+      }
+      throw new Bail('method handle chain');
+    }
+    /** Work out which member an invokedynamic call really reaches, without calling it.
+     *  constArgs holds a constant (or undefined) per argument. Result: {ok, kind, ref, map} or {ok, constant}. */
+    resolveIndy(cf, r, constArgs) {
+      this.steps = 0; this.limit = this.opts.clinitLimit; this.frames = [{ cls: cf.name, m: '<clinit>' }];
+      try {
+        if (this.spent > this.opts.totalBudget) return { ok: false, reason: 'emulation budget exhausted' };
+        const pd = parseMethodDesc(r.desc), b = this.bootstrap(cf, r);
+        if (!this.provider(b.h.ref.owner)) return { ok: false, reason: 'library bootstrap' };
+        let cs = this.runBootstrap(cf, r, b, { MT: r.desc }); if (cs && cs.MH) cs = { target: cs };
+        if (!cs || !cs.target) return { ok: false, reason: 'no call site' };
+        let f = this.peel(cs.target, pd.args.map((_, i) => i));
+        if (f.h.k === 'const') return { ok: true, constant: this.toConst(f.h.v) };
+        if (f.h.k !== 'direct' || this.isDispatcher(f.h)) {
+          const tags = pd.args.map((d, i) => constArgs && constArgs[i] !== undefined ? this.fromConst(constArgs[i]) : Object.assign(unkObj(d), { arg: i }));
+          this.capture = true; let got = null;
+          try { this.invokeMH(cs.target, tags); } catch (e) { if (!e.CAPTURE) throw e; got = e; } finally { this.capture = false; }
+          if (!got) return { ok: false, reason: 'no target' };
+          // match what reached the target back to the call's own arguments
+          const used = new Set(); f = { h: got.CAPTURE, map: got.args.map((v, p) => {
+            if (isU(v) && v.arg !== undefined) { used.add(v.arg); return v.arg; }
+            for (let i = p; i < pd.args.length; i++) if (!used.has(i) && (tags[i] === v || (v && v.BOX && v.v === tags[i]))) { used.add(i); return i; }
+            return { v };
+          }) };
+        }
+        const map = f.map.map(m => typeof m === 'number' ? m : { c: this.toConst(unbox(m.v)) });
+        return { ok: true, kind: f.h.kind, ref: f.h.ref, map };
+      } catch (e) { return { ok: false, reason: this.why(e) }; } finally { this.capture = false; }
+    }
   }
 
-  root.UEmu = { Emulator, Bail };
+  root.UEmu = { Emulator, Bail, jhash };
 })(typeof self !== 'undefined' ? self : this);

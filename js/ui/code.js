@@ -8,7 +8,7 @@
     constructor(app, report, scanId) {
       this.app = app; this.report = report; this.scanId = scanId;
       this.tabs = []; this.active = null; this.cache = new Map();
-      this.opts = { fold: true, emulate: true, inlineLambdas: true, remap: !!(report.mapping && !report.mapping.error), outline: false };
+      this.opts = { fold: true, emulate: true, inlineLambdas: true, remap: !!(report.mapping && !report.mapping.error), outline: false, rename: !!(report.obf && report.obf.nameScore >= 20) };
       this.mapLabel = report.mapping && report.mapping.label || null;
       this.expanded = new Set();
       this.filter = '';
@@ -128,10 +128,11 @@
           h('option', { value: 'file' }, 'Names: load mapping file…'));
         mapSel.value = this.opts.remap ? (this.mapChoice || 'builtin') : 'none';
         const tg = (k, label, title) => h('label.chk', { title }, h('input', { type: 'checkbox', checked: this.opts[k], on: { change: e => { this.opts[k] = e.target.checked; this.renderView(); } } }), label);
-        this.barEl.append(seg, t.view === 'java' ? mapSel : null, t.view === 'java' ? tg('fold', 'Deobfuscate', 'Fold constants and emulate string decryptors') : null, t.view === 'java' ? tg('inlineLambdas', 'Inline lambdas') : null, h('div.sp'),
+        this.barEl.append(...[seg, t.view === 'java' ? mapSel : null, t.view === 'java' ? tg('fold', 'Deobfuscate', 'Decrypt strings, resolve hidden calls and restore control flow') : t.view === 'bytecode' ? tg('fold', 'Cleaned', 'Show the bytecode after deobfuscation') : null, t.view === 'java' ? tg('rename', 'Readable names', 'Replace names the obfuscator destroyed with descriptive ones') : null, t.view === 'java' ? tg('inlineLambdas', 'Inline lambdas') : null, h('div.sp'),
           t.view === 'java' ? h('button.btn.xs', { on: { click: () => { this.opts.outline = !this.opts.outline; this.renderView(); } } }, icon('list'), 'Outline') : null,
           h('button.btn.xs', { on: { click: () => this.copyCurrent() } }, icon('copy'), 'Copy'),
-          h('button.btn.xs', { on: { click: () => this.downloadCurrent() } }, icon('down'), 'Save'));
+          h('button.btn.xs', { title: 'Save this class', on: { click: () => this.downloadCurrent() } }, icon('down'), 'Save'),
+          h('button.btn.xs', { title: 'Download the whole jar as source or cleaned classes', on: { click: () => this.app.openDownloads() } }, icon('down'), 'All source')].filter(Boolean));
       } else {
         const isText = f.entry.type === 'text';
         const seg = h('div.seg', [['auto', isText ? 'Text' : /png|jpeg|gif/.test(f.entry.type) ? 'Preview' : 'Info'], ['hex', 'Hex']].map(([k, l]) => h('button' + (t.view === k ? '.on' : ''), { on: { click: () => { t.view = k; this.renderView(); } } }, l)));
@@ -163,7 +164,7 @@
     }
     afterMap(r, choice) { this.opts.remap = !!r; this.mapChoice = choice; this.mapLabel = r && r.label; this.cache.clear(); this.statusEl.lastChild.textContent = 'Names: ' + (r ? r.label + ' · ' + fmtNum(r.size) + ' names' : 'as compiled'); toast(r ? 'Using ' + r.label : 'Mappings cleared'); this.renderView(); }
 
-    key(t) { return t.path + '|' + t.view + '|' + JSON.stringify([this.opts.fold, this.opts.emulate, this.opts.inlineLambdas, this.opts.remap, this.mapLabel]); }
+    key(t) { return t.path + '|' + t.view + '|' + JSON.stringify([this.opts.fold, this.opts.emulate, this.opts.inlineLambdas, this.opts.remap, this.opts.rename, this.mapLabel]); }
 
     async renderView() {
       const t = this.active; this.renderBar(t);
@@ -173,8 +174,8 @@
       try {
         let content = this.cache.get(k);
         if (!content) {
-          if (f.cls && t.view === 'java') content = await this.app.api('decompile', { scanId: this.scanId, path: f.cls, o: { fold: this.opts.fold, emulate: this.opts.fold, inlineLambdas: this.opts.inlineLambdas, remap: this.opts.remap } });
-          else if (f.cls && (t.view === 'bytecode' || t.view === 'cp')) content = { text: await this.app.api('bytecode', { scanId: this.scanId, path: f.cls, kind: t.view }) };
+          if (f.cls && t.view === 'java') content = await this.app.api('decompile', { scanId: this.scanId, path: f.cls, o: { fold: this.opts.fold, emulate: this.opts.fold, inlineLambdas: this.opts.inlineLambdas, remap: this.opts.remap, rename: this.opts.rename } });
+          else if (f.cls && (t.view === 'bytecode' || t.view === 'cp')) content = { text: await this.app.api('bytecode', { scanId: this.scanId, path: f.cls, kind: t.view, clean: t.view === 'bytecode' && this.opts.fold }) };
           else content = { bytes: await this.app.api('entry', { scanId: this.scanId, path: f.path }) };
           this.cache.set(k, content);
         }
@@ -198,7 +199,7 @@
           v.appendChild(h('div.outline', content.members.filter(m => m.kind !== 'class').map(m => h('div', { on: { click: () => this.gotoLine(m.line) } }, h('span.k', m.kind === 'field' ? 'F' : 'M'), m.name))));
         }
         const st = content.stats;
-        this.statusEl.firstChild.textContent = t.view === 'java' && st ? st.methods + ' methods · ' + (st.failed ? st.failed + ' failed · ' : '') + (content.decrypted && content.decrypted.length ? content.decrypted.length + ' decrypted · ' : '') + lines.length + ' lines' : lines.length + ' lines';
+        this.statusEl.firstChild.textContent = t.view === 'java' && st ? st.methods + ' methods · ' + (st.failed ? st.failed + ' failed · ' : '') + (content.decrypted && content.decrypted.length ? content.decrypted.length + ' decrypted · ' : '') + (content.cleaned ? this.app.cleanedText(content.cleaned) + ' · ' : '') + lines.length + ' lines' : lines.length + ' lines';
         if (t.goto) { const g = t.goto; t.goto = null; requestAnimationFrame(() => this.goto(g, content)); }
         return;
       }
@@ -264,7 +265,7 @@
     copyCurrent() { const c = this.current; if (!c) return; copy(c.content.text != null ? c.content.text : new TextDecoder().decode(c.content.bytes)); }
     downloadCurrent() {
       const c = this.current; if (!c) return; const t = c.t;
-      if (c.content.text != null) download(simple(t.path).replace(/\.class$/, t.view === 'java' ? '.java' : '.txt'), c.content.text, 'text/plain');
+      if (c.content.text != null) { const pub = t.view === 'java' && /^(?:[\w@ ]+ )?(?:class|interface|enum|record|@interface) ([\w$]+)/m.exec(c.content.text); download((pub ? pub[1] : simple(t.path).replace(/\.class$/, '')) + (t.view === 'java' ? '.java' : '.txt'), c.content.text, 'text/plain'); }
       else download(simple(t.path), c.content.bytes);
     }
 

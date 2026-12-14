@@ -1,6 +1,6 @@
 /* Unjar — Web Worker: runs analysis and serves code/bytes to the UI. Nothing leaves the browser
  * except optional lookups the user enabled (Modrinth hash check, Fabric mapping download). */
-importScripts('zip.js', 'classfile.js', 'hash.js', 'emulator.js', 'decompiler.js', 'families.js', 'rules.js', 'metadata.js', 'mappings.js', 'analyzer.js');
+importScripts('zip.js', 'classfile.js', 'hash.js', 'crypto.js', 'jlib.js', 'emulator.js', 'deobf.js', 'decompiler.js', 'renamer.js', 'families.js', 'rules.js', 'metadata.js', 'mappings.js', 'analyzer.js', 'exporter.js');
 
 const scans = new Map(); // scanId -> state
 let builtinMappings = null;
@@ -25,7 +25,7 @@ self.onmessage = async ev => {
         scans.set(scanId, r.state);
         // default remapping for intermediary mods
         if (opts && opts.autoRemap !== false && r.report.versions.namespace === 'intermediary') {
-          try { const m = await getBuiltin(); r.state.mappings = m; r.state.mapLabel = m.label; r.report.mapping = { label: m.label, size: m.size, auto: true }; } catch (e) { r.report.mapping = { error: 'Built-in mappings unavailable: ' + e.message }; }
+          try { const m = await getBuiltin(); const use = st => { st.mappings = m; st.mapLabel = m.label; for (const c of st.children.values()) use(c); }; use(r.state); r.report.mapping = { label: m.label, size: m.size, auto: true }; } catch (e) { r.report.mapping = { error: 'Built-in mappings unavailable: ' + e.message }; }
         }
         reply(id, true, r.report);
         break;
@@ -34,13 +34,13 @@ self.onmessage = async ev => {
         const { scanId, path, o } = args;
         const { st, p } = UAnalyzer.resolveState(scans.get(scanId), path);
         const r = UAnalyzer.decompileWith(st, p, o);
-        reply(id, true, { text: r.text, members: r.members, decrypted: r.decrypted, stats: r.stats });
+        reply(id, true, { text: r.text, members: r.members, decrypted: r.decrypted, stats: r.stats, cleaned: r.cleaned || null });
         break;
       }
       case 'bytecode': {
-        const { scanId, path, kind } = args;
+        const { scanId, path, kind, clean } = args;
         const { st, p } = UAnalyzer.resolveState(scans.get(scanId), path);
-        const cf = st.classes.get(p); if (!cf) throw new Error('Class not found');
+        const cf = clean ? st.deobf.get(p).cf : st.classes.get(p); if (!cf) throw new Error('Class not found');
         reply(id, true, kind === 'cp' ? UDecompiler.constantPoolText(cf) : UDecompiler.bytecodeText(cf));
         break;
       }
@@ -93,17 +93,10 @@ self.onmessage = async ev => {
         break;
       }
       case 'export': {
-        const { scanId, o } = args;
-        const st = scans.get(scanId);
-        const files = []; let i = 0; const total = st.classes.size;
-        for (const n of st.classes.keys()) {
-          if (n.includes('$') && !o.inner) { /* inner classes are decompiled separately */ }
-          try { const r = UAnalyzer.decompileWith(st, n, o); files.push({ name: (r.mappedName || n) + '.java', data: r.text }); } catch (e) { files.push({ name: n + '.java', data: '// failed: ' + e.message }); }
-          if (++i % 25 === 0) self.postMessage({ progress: true, scanId, pct: Math.round(100 * i / total), msg: 'Decompiling ' + i + '/' + total });
-        }
-        for (const [name, e] of st.entries) if (!/\.class$/i.test(name) && e.info.type === 'text') files.push({ name: 'resources/' + name, data: e.data });
-        const blob = UZip.write(files);
-        reply(id, true, blob);
+        const { scanId, kind, o, extra } = args;
+        const r = await UExporter.build(scans.get(scanId), kind, o || {}, (pct, msg) => self.postMessage({ progress: true, scanId, pct, msg }), extra);
+        if (r.files) { self.postMessage({ progress: true, scanId, pct: 100, msg: 'Compressing ' + r.files.length + ' files' }); r.blob = await UZip.pack(r.files); r.count = r.files.length; delete r.files; }
+        reply(id, true, r);
         break;
       }
       case 'diff': {

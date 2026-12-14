@@ -1,18 +1,39 @@
 # Unjar
 
-Static analyzer for Minecraft mods. Unjar decompiles a `.jar`, decrypts obfuscated strings, extracts webhooks and network indicators, and checks the code against behaviour rules and known malware families. It covers every release from **1.21 to 26.3** and runs entirely in the browser, so files are never uploaded.
+Static analyzer for Minecraft mods. Unjar decompiles a `.jar`, decrypts obfuscated strings, undoes common obfuscation, extracts webhooks and network indicators, and checks the code against behaviour rules and known malware families. It covers every release from **1.21 to 26.3** and runs entirely in the browser, so files are never uploaded.
 
 ## Features
 
-- **Decompiler.** Rebuilds bytecode into Java with loops, switch, try/catch, ternaries, lambdas and string concatenation. Each class also has bytecode, constant-pool and hex views, and the whole jar can be exported as sources.
-- **String decryption.** A sandboxed bytecode emulator runs decryptor methods and `<clinit>` string tables, which covers XOR, Base64, char/byte arrays and Allatori/ZKM-style stack-trace keys.
+- **Decompiler.** Rebuilds bytecode into Java: loops, for-each, switch (including on strings), try/catch/finally, try-with-resources, ternaries, lambdas, records, enums, nested and anonymous classes. Each class also has bytecode, constant-pool and hex views.
+- **Deobfuscator.** Cleans obfuscated classes before decompiling them (see below). In the code viewer you can switch it off to compare with the original.
+- **String decryption.** A sandboxed bytecode emulator runs decryptor methods and `<clinit>` string tables, which covers XOR, Base64, AES, DES, char/byte arrays and stack-trace keys.
+- **Downloads.** Deobfuscated source, plain decompiled source, a cleaned `.jar` for other tools, the recovered strings, and a Tiny v2 file of the names that were changed.
 - **Webhook detector.** Finds Discord, Slack, Guilded and Telegram endpoints, including ones assembled at runtime. Each can be copied, checked for liveness, or (Discord) deleted after a confirmation step.
 - **Malware families.** SilentNet, WeedHack/Majanito, PussyRAT/MaksStealer, the Stargazers loader and fractureiser. Each match has a confidence level and links to the research.
 - **82 behaviour rules.** Combination rules require the evidence to be in the same class or method.
 - **Mappings.** Intermediary names are mapped to Yarn automatically from a built-in dictionary. You can also download exact Yarn builds, or load Tiny v1/v2, ProGuard, TSRG/TSRG2, SRG or CSRG files.
 - **Metadata and compatibility.** Reads Fabric, Quilt, Forge, NeoForge, Bukkit/Paper, Velocity and BungeeCord metadata, and builds a compatibility matrix for 1.21 → 26.3 that accounts for Java 21/25 and obfuscated/unobfuscated releases.
 - **Other report views:** mixin map, capability matrix, entropy barcode, package treemap, nested-jar recursion, jar diff, and Modrinth hash verification.
-- **Exports and tools:** JSON, Markdown and IOC exports, a command palette (`Ctrl K`), scan history (IndexedDB), custom regex rules, and light and dark themes.
+- **Reports and tools:** JSON, Markdown and IOC reports, a command palette (`Ctrl K`), scan history (IndexedDB), custom regex rules, and light and dark themes.
+
+## Deobfuscation
+
+| Technique | What Unjar does | Seen in |
+| --- | --- | --- |
+| Encrypted strings and string tables | Runs the decryptor in the emulator and puts the text back | Zelix KlassMaster, Allatori, Skidfuscator, qProtect, Branchlock, Grunt |
+| `invokedynamic` call hiding | Resolves each call site to the method or field it really uses | Zelix KlassMaster, qProtect |
+| Control-flow flattening | Follows the dispatcher and restores the original order | Grunt, qProtect |
+| Opaque predicates, jumps through exceptions | Removes branches that can never be taken and turns exception jumps into plain ones | Skidfuscator, Zelix KlassMaster, Branchlock |
+| Key parameters and method salts | Solves the key passed between methods | Branchlock |
+| Scrambled numbers, proxy methods, junk handlers | Folds, inlines and drops them | Skidfuscator, Grunt, qProtect, Zelix KlassMaster |
+| Destroyed names | Gives classes, methods and fields consistent descriptive names | All of the above |
+
+Two limits:
+
+- It was tested on programs protected with reimplementations of the published techniques, not with the commercial tools themselves. Those tools change between versions, so results on a real client vary.
+- Original names are deleted by obfuscators, not hidden. The new names are descriptions, not the author's names. Code moved into native libraries (JNIC, native-obfuscator) can't be recovered.
+
+Control flow that can't be expressed in Java is printed as a `goto` with a comment instead of being guessed at.
 
 ## Deploy to GitHub Pages
 
@@ -46,6 +67,10 @@ js/
   zip.js              zip reader/writer (ZIP64, anomalies, bomb guard)
   classfile.js        class-file parser + disassembler
   emulator.js         sandboxed JVM interpreter for string decryption
+  jlib.js             Java library methods the interpreter needs
+  crypto.js           AES, DES, SHA-2 and friends for decryptors
+  deobf.js            bytecode deobfuscator
+  renamer.js          readable names for obfuscated classes
   decompiler.js       bytecode → Java
   hash.js             MD5 / SHA / CurseForge fingerprint / entropy
   families.js         malware family signatures
@@ -53,6 +78,7 @@ js/
   metadata.js         mod metadata + version ranges
   mappings.js         Tiny / ProGuard / TSRG / SRG parsing, Yarn download
   analyzer.js         analysis pipeline
+  exporter.js         source, jar, strings and name-map downloads
   worker.js           Web Worker entry
   app.js              UI: routing, report views, pages
   ui/                 DOM helpers, highlighter, visualisations, code explorer

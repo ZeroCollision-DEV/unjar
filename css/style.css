@@ -795,3 +795,20 @@ footer.foot .sp { flex: 1; }
   .top, .tabs, .rh-actions, .dropveil, footer { display: none !important; }
   body { background: #fff; color: #000; }
 }
+
+/* source downloads + deobfuscation summary */
+.dl-opts { display: flex; gap: 20px; padding: 2px 0 14px; flex-wrap: wrap; }
+.dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 20px; align-items: center; padding: 12px 0; border-top: 1px solid var(--line); }
+.dl b { font-weight: 600; color: var(--fg); }
+.dl b .mono { margin-left: 8px; font-size: 11.5px; font-weight: 400; color: var(--fg-3); }
+.dl p { margin: 3px 0 0; font-size: 12.5px; color: var(--fg-2); max-width: 62ch; }
+.dl .btn { min-width: 92px; justify-content: center; }
+.dl-bar { height: 2px; background: var(--line); margin-top: 4px; }
+.dl-bar i { display: block; height: 100%; width: 0; background: var(--fg); transition: width .15s linear; }
+.dl-note { padding-top: 10px; font-size: 12.5px; color: var(--fg-2); min-height: 30px; }
+.undo { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; font-size: 13px; }
+.undo b { text-align: right; font-weight: 600; font-family: var(--mono); font-size: 12.5px; }
+.undo-f { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); display: grid; gap: 8px; font-size: 13px; }
+.undo-f b { display: block; font-weight: 600; }
+.undo-f span { color: var(--fg-2); font-size: 12.5px; }
+@media (max-width: 560px) { .dl { grid-template-columns: 1fr; gap: 8px; } .dl .btn { justify-self: start; } }

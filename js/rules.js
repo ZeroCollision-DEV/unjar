@@ -558,6 +558,7 @@
     else if (s >= 22) verdict = 'review';
     else verdict = 'clean';
     if (verdict === 'malicious') s = Math.max(s, 85);
+    if (verdict === 'suspicious') s = Math.min(s, 79); // keep the score inside the band of its verdict
     return { score: Math.min(s, 100), verdict };
   }
 

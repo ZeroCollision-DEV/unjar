@@ -1,7 +1,7 @@
 /* Unjar — analysis engine (runs inside the Web Worker). */
 (function (root) {
   'use strict';
-  const { UZip, UClass, UHash, UEmu, UDecompiler, URules, UFamilies, UMeta } = root;
+  const { UZip, UClass, UHash, UEmu, UDeobf, URenamer, UDecompiler, URules, UFamilies, UMeta } = root;
 
   const TEXT_EXT = /\.(json|json5|txt|md|toml|ya?ml|properties|cfg|conf|ini|xml|mcmeta|lang|js|ts|mf|sf|accesswidener|aw|classtweaker|csv|html?|css|sh|bat|cmd|ps1|vbs|py|kt|java|gradle|log|snbt|mcfunction|glsl|vsh|fsh|frag|vert|list|policy|service|in)$/i;
   const KNOWN_BSM = new Set(['java/lang/invoke/LambdaMetafactory', 'java/lang/invoke/StringConcatFactory', 'java/lang/runtime/ObjectMethods', 'java/lang/runtime/SwitchBootstraps', 'java/lang/invoke/ConstantBootstraps']);
@@ -146,6 +146,7 @@
     let nsIntermediary = 0, nsMojang = 0, nsYarn = 0, nsSrg = 0;
     let maxMajor = 0; const majors = {};
 
+    const emu = newEmulator(state, 30000000), deobf = newDeobfuscator(state, emu); state.emu = emu; state.deobf = deobf;
     let ci = 0;
     for (const [cname, cf] of state.classes) {
       ci++;
@@ -216,6 +217,7 @@
         let insns;
         try { insns = UClass.disassemble(m.code.code); } catch (err) { badClasses.push(cname + '.' + m.name + ': ' + err.message); continue; }
         totalInsns += insns.length;
+        if (opts.emulate && !insns.some(x => x.invalid)) deobf.scanMethod(cf, m, insns);
         const loc = { cls: cname, m: m.name, d: m.desc };
         const isEntry = m.name === '<clinit>' || entryClasses.has(cname) && (m.name === 'onInitialize' || m.name === 'onInitializeClient' || m.name === '<init>' || m.name === 'onInitializeServer');
         for (let k = 0; k < insns.length; k++) {
@@ -260,19 +262,22 @@
     // ---- deep pass: emulate decryptors + fold constant strings ----
     const decrypted = [];
     if (opts.emulate) {
-      const emu = new UEmu.Emulator(n => state.classes.get(n) || null, { totalBudget: 30000000 });
-      state.emu = emu;
       const deadline = Date.now() + opts.deepBudgetMs;
-      const list = Array.from(deepCandidates);
+      deobf.deadline = deadline;
+      const list = Array.from(new Set([...deobf.finishScan(), ...deepCandidates]));
       // also classes with <clinit> filling a static String[]: covered by deepCandidates via getstatic
       let k = 0;
       for (const cname of list) {
         if (Date.now() > deadline) { anomalies.push('Deobfuscation time budget reached after ' + k + ' of ' + list.length + ' classes'); break; }
         k++;
-        if (k % 10 === 0) P(60 + Math.round(20 * k / list.length), 'Deobfuscating strings (' + k + '/' + list.length + ')');
+        if (k % 10 === 0) P(60 + Math.round(20 * k / list.length), 'Deobfuscating (' + k + '/' + list.length + ')');
         const cf = state.classes.get(cname);
         try {
-          const r = decompileWith(state, cname, {}, true);
+          // calls that were hidden behind invokedynamic or proxies count like ordinary ones for every rule
+          const clean = deobf.get(cname);
+          for (const c of clean.calls) addRef(c.op >= 178 && c.op <= 181 ? fields : refs, c.owner + '.' + c.name, { cls: cname, m: c.from });
+          const r = decompileWith(state, cname, {}, true), seen = new Set(r.decrypted.map(d => d.value));
+          for (const d of clean.decrypted) if (!seen.has(d.value) && d.value.length > 1) { seen.add(d.value); r.decrypted.push(d); } // recovered, but folded away again in the final source
           for (const d of r.decrypted) { decrypted.push({ value: d.value, how: d.how, cls: cname, m: d.method }); addStr(d.value, { cls: cname, m: d.method.split('(')[0] }, { decrypted: true, how: d.how }); }
           // literals the decompiler assembled by folding concatenations / decrypted pieces
           const LIT = /"((?:[^"\\\n]|\\.)*)"/g; let lm; let curM = null;
@@ -291,6 +296,8 @@
         } catch (err) { /* ignore */ }
       }
       report.emulator = Object.assign({}, emu.stats, { candidates: list.length });
+      report.deobf = deobf.summary(); for (const f of report.deobf.fingerprints) if (f.sure) obfuscators.add(f.name);
+      deobf.resume(); emu.spent = 0; // classes opened later are not bound by the scan's budget
     }
 
     // ---- Base64 / hex strings that decode to text or binaries ----
@@ -339,7 +346,7 @@
     if (classNames.length > 10 && classNames.filter(n => /(^|\/)[a-z]{1,2}$/.test(n)).length / classNames.length > 0.5) obfuscators.add('ProGuard-style renaming (a, b, c...)');
     if (classNames.filter(n => /^net\/java\/[a-z]$/.test(n)).length >= 3) obfuscators.add('DoomsDay protector (SilentNet)');
     if (customIndy > 20) obfuscators.add('Invokedynamic call obfuscation');
-    const obf = { nameScore, examples: obfExamples, obfuscators: Array.from(obfuscators), decryptorCandidates: Array.from(decryptorSites.entries()).map(([k, n]) => ({ method: k, sites: n })), customIndy, unicodeTricks };
+    const obf = { nameScore, examples: obfExamples, obfuscators: Array.from(obfuscators), decryptorCandidates: Array.from(decryptorSites.entries()).filter(([k]) => { if (!opts.emulate) return true; const i = k.indexOf('('), j = k.lastIndexOf('.', i), t = emu.methodOf(k.slice(0, j), k.slice(j + 1, i), k.slice(i)); return !t || !t.m.code || deobf.decryptorLike(k.slice(0, j), k.slice(j + 1, i), k.slice(i)); }).map(([k, n]) => ({ method: k, sites: n })), customIndy, unicodeTricks };
 
     // ---- namespace & version info ----
     let namespace = 'none';
@@ -483,22 +490,44 @@
     while (p.includes('!/')) { const i = p.indexOf('!/'); const child = st.children.get(p.slice(0, i)); if (!child) throw new Error('Nested archive not found'); st = child; p = p.slice(i + 2); }
     return { st, p };
   }
+  function newEmulator(state, budget) { return new UEmu.Emulator(n => state.classes.get(n) || null, { totalBudget: budget || 60000000, resource: p => { const e = state.entries.get(p); return e ? e.data : null; } }); }
+  function newDeobfuscator(state, emu) {
+    return new UDeobf.Deobfuscator(state.classes, emu, { nameScore: obfNameScore, measure: cf => { const s = UDecompiler.decompileClass(cf, { inlineLambdas: false }).stats; return s.gotos * 10 + s.failed * 100; } });
+  }
+  /** Names for obfuscated members, on top of whatever mappings are active. */
+  function renamerOf(state, remap) {
+    const key = remap && state.mappings ? state.mapLabel || 'm' : ''; if (state.renamer && state.renamerKey === key) return state.renamer;
+    state.renamerKey = key; return state.renamer = new URenamer.Renamer(state.classes, { nameScore: obfNameScore, mappings: key ? state.mappings.names() : null, isDecryptor: state.deobf ? (a, b, c) => state.deobf.decryptorLike(a, b, c) : null });
+  }
   function decompileWith(state, cname, o, forAnalysis) {
     o = o || {};
-    const key = cname + '|' + (o.remap ? state.mapLabel || 'm' : '') + '|' + (o.fold === false ? 0 : 1) + (o.emulate === false ? 0 : 1) + (o.inlineLambdas === false ? 0 : 1);
-    if (state.decompCache.has(key) && !forAnalysis) return state.decompCache.get(key);
-    const cf = state.classes.get(cname); if (!cf) throw new Error('Class not found: ' + cname);
-    const emu = state.emu || (state.emu = new UEmu.Emulator(n => state.classes.get(n) || null));
+    const key = cname + '|' + (o.remap ? state.mapLabel || 'm' : '') + '|' + (o.fold === false ? 0 : 1) + (o.emulate === false ? 0 : 1) + (o.inlineLambdas === false ? 0 : 1) + (o.rename ? 'r' : '');
+    if (state.decompCache.has(key) && !forAnalysis && !o.innerOf) return state.decompCache.get(key);
+    let cf = state.classes.get(cname); if (!cf) throw new Error('Class not found: ' + cname);
+    const emu = state.emu, deobf = state.deobf; let clean = null;
+    if (o.fold !== false && o.emulate !== false) { clean = deobf.get(cname); cf = clean.cf; }
     const opts = {
       fold: o.fold !== false, inlineLambdas: o.inlineLambdas !== false,
-      names: o.remap && state.mappings ? state.mappings.names() : null,
-      resolveCall: o.emulate === false ? null : (ow, n, d, a, c) => emu.evalStatic(ow, n, d, a, c),
+      classOf: n => { const c = state.classes.get(n); return !c ? null : o.fold !== false && o.emulate !== false ? deobf.get(n).cf : c; },
+      supersOf: n => { const out = [], q = [n]; while (q.length && out.length < 60) { const c = state.classes.get(q.shift()); if (c) for (const s of [c.superName, ...c.interfaces]) if (s && !out.includes(s)) { out.push(s); q.push(s); } } return out; },
+      names: o.rename ? renamerOf(state, o.remap).names() : o.remap && state.mappings ? state.mappings.names() : null, origin: !!o.rename,
+      resolveCall: o.emulate === false ? null : (ow, n, d, a, c) => deobf.decryptorLike(ow, n, d) ? emu.evalStatic(ow, n, d, a, c) : null,
       resolveStatic: o.emulate === false ? null : (ow, f) => { if (!(ow in state.statics)) state.statics[ow] = state.classes.has(ow) ? emu.staticsOf(ow) : null; return state.statics[ow] && state.statics[ow][f]; }
     };
+    if (o.innerOf) { opts.innerOf = o.innerOf; return UDecompiler.decompileClass(cf, opts); }
     const r = UDecompiler.decompileClass(cf, opts);
+    if (clean && clean.changed) r.cleaned = clean.counts;
     state.decompCache.set(key, r);
     return r;
   }
 
-  root.UAnalyzer = { analyze, decompileWith, resolveState, detectType };
+  /** Which classes become files of their own, and which are written inside them. */
+  function sourceLayout(state, o) {
+    const names = o.rename ? renamerOf(state, o.remap).names() : o.remap && state.mappings ? state.mappings.names() : null, map = n => (names && names.cls ? names.cls(n) : n) || n, back = new Map(); for (const n of state.classes.keys()) back.set(map(n), n);
+    const kids = new Map(), tops = []; for (const n of state.classes.keys()) { const p = UDecompiler.nestParent(map(n)), q = p && back.get(p); if (q && q !== n) { if (!kids.has(q)) kids.set(q, []); kids.get(q).push(n); } else tops.push(n); }
+    const get = n => o.fold !== false && o.emulate !== false ? state.deobf.get(n).cf : state.classes.get(n);
+    return { tops, size: n => 1 + (kids.get(n) || []).reduce((a, k) => a + 1, 0), innerOf: n => (kids.get(n) || []).map(get) };
+  }
+
+  root.UAnalyzer = { sourceLayout, analyze, decompileWith, resolveState, renamerOf, detectType };
 })(typeof self !== 'undefined' ? self : this);

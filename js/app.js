@@ -223,7 +223,8 @@
       h('section.sec', h('div.wrap',
         h('div.sec-h', h('div', h('span.idx', '02'), h('div.label', { style: { marginTop: '8px' } }, 'Features')), h('div', h('h2', 'Built for people who need to know what a mod actually does.'))),
         h('div.index.rv.stg-in', [
-          ['code', 'Full decompiler', 'Code tab', 'Readable Java for every class, with bytecode, constant pool and hex views a click away. Export the whole jar as sources.'],
+          ['code', 'Full decompiler', 'Code tab', 'Readable Java for every class, with bytecode, constant pool and hex views a click away. Download the whole jar as source.'],
+          ['branch', 'Deobfuscator', 'Code tab · Deobfuscate', 'Undoes flattened control flow, opaque branches, hidden invokedynamic calls, proxy methods, junk handlers and scrambled numbers. Handles the techniques used by Zelix KlassMaster, Allatori, Skidfuscator, qProtect and Branchlock.'],
           ['key', 'String decryption', 'Strings tab', 'Emulates decryptor methods and <clinit> string tables, then shows the plain text inline, marked as decrypted.'],
           ['hook', 'Webhook detector', 'Webhooks tab', 'Finds Discord, Slack, Guilded and Telegram endpoints, even when they are built from pieces at runtime. Copy them, check if they are live, or delete them.'],
           ['shield', 'Malware family signatures', 'Families tab', 'SilentNet, WeedHack, PussyRAT, the Stargazers loader and fractureiser, with confidence levels and links to the original research.'],
@@ -247,7 +248,7 @@
           ['What do I do if a mod is malicious?', 'Don\'t run it. If you already did: sign out of Minecraft everywhere (change your Microsoft password), log out of Discord on all devices and change its password, revoke browser sessions, move crypto to a new wallet, and scan the PC. Report the upload to the site that hosted it.'],
           ['What is a webhook and why can I delete it?', 'A Discord webhook is a URL that lets anyone post into a channel. Stealers use them to send your tokens to the attacker. Anyone holding the URL can delete it, which cuts that copy of the stealer off. Unjar asks before it sends the delete request.'],
           ['Is there something safe to try it on?', 'Yes: use "Scan a sample stealer" at the top of this page. It is a fake mod made for Unjar that hides a Discord webhook behind XOR encryption, reads the session token by reflection and contains a Defender-exclusion command. It has no entrypoints and its code is switched off, so it does nothing if run.'],
-          ['Does it handle obfuscated mods?', 'Renamed classes are fine. Encrypted strings are decrypted when the decryptor can be emulated (most XOR, Base64, char-array, Allatori- and ZKM-style schemes). Java-to-native protectors such as JNIC are detected but their code cannot be read.']
+          ['Does it handle obfuscated mods?', 'Renamed classes are fine. Unjar decrypts strings (XOR, Base64, AES, DES, Blowfish, Allatori- and ZKM-style keys), restores flattened control flow, resolves calls hidden behind invokedynamic and replaces destroyed names with descriptive ones. Custom protectors can still defeat parts of it, and Java-to-native protectors such as JNIC are detected but their code cannot be read.']
         ].map(([q, a], i) => h('details', h('summary', h('span.idx', String(i + 1).padStart(2, '0')), q), h('div.a', a)))))),
       footer());
     clear(main).appendChild(page);
@@ -444,7 +445,11 @@
       h('div', { style: { marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '13px' } },
         o.obfuscators.length ? o.obfuscators.map(x => h('div', h('span.tag', 'tool'), ' ', x)) : h('div.muted', 'No known obfuscator fingerprint.'),
         o.decryptors.length ? h('div.muted', o.decryptors.length + ' suspected string decryptor' + (o.decryptors.length > 1 ? 's' : '') + (r.emulator ? ' · emulator ran ' + fmtNum(r.emulator.calls || 0) + ' calls' : '')) : null,
-        o.customIndy ? h('div.muted', o.customIndy + ' hidden invokedynamic calls') : null))));
+        o.customIndy ? h('div.muted', fmtNum(o.customIndy) + ' hidden invokedynamic calls') : null))));
+    const d = r.deobf; if (d && d.classes) right.appendChild(h('div.panel', h('div.panel-h', h('h3', 'Deobfuscation'), h('span.sp'), h('button.btn.xs', { on: { click: () => openDownloads() } }, icon('down'), 'Source')), h('div.panel-b',
+      h('div.undo', cleanedRows(d.counts).flatMap(([n, t]) => [h('b.num', n), h('span', t)])),
+      h('p.dim', { style: { fontSize: '12.5px', margin: '12px 0 0' } }, fmtNum(d.methods) + (d.methods === 1 ? ' method' : ' methods') + ' rewritten in ' + fmtNum(d.classes) + (d.classes === 1 ? ' class' : ' classes') + (d.partial ? '. The time budget ran out; remaining classes are cleaned when you open them' : '') + '.'),
+      d.fingerprints.length ? h('div.undo-f', d.fingerprints.map(f => h('div', h('b', f.name), h('span', (f.sure ? '' : 'Possibly: ') + f.why)))) : null)));
     if (r.anomalies.length) right.appendChild(h('div.panel', h('div.panel-h', h('h3', 'Archive notes')), h('div.panel-b', { style: { fontSize: '12.5px', display: 'flex', flexDirection: 'column', gap: '6px' } }, r.anomalies.slice(0, 8).map(a => h('div.mono', { style: { fontSize: '11.5px', overflowWrap: 'anywhere' } }, a)))));
     tb.appendChild(h('div.cols', left, right));
   }
@@ -736,10 +741,43 @@
       h('button.btn', { on: { click: () => download(base(r) + '.unjar.md', markdown(r), 'text/markdown') } }, icon('down'), 'Summary (Markdown)'),
       h('button.btn', { on: { click: () => copy(markdown(r)) } }, icon('copy'), 'Copy summary as Markdown'),
       h('button.btn', { on: { click: () => copy(iocList(r)) } }, icon('copy'), 'Copy IOCs (webhooks, URLs, IPs, hashes)'),
-      h('button.btn', { on: { click: async e => { const b = e.currentTarget; b.disabled = true; b.lastChild.textContent = 'Decompiling…'; try { const blob = await api('export', { scanId: state.scanId, o: { fold: true, emulate: true, inlineLambdas: true, remap: !!(state.code ? state.code.opts.remap : r.mapping && !r.mapping.error) } }); download(base(r) + '-sources.zip', blob); } catch (err) { toast(err.message, true); } b.disabled = false; b.lastChild.textContent = 'Decompiled sources (.zip)'; } } }, icon('code'), h('span', 'Decompiled sources (.zip)')),
+      h('button.btn', { on: { click: () => openDownloads() } }, icon('code'), 'Source code and cleaned classes…'),
       h('button.btn', { on: { click: () => window.print() } }, icon('file'), 'Print / save as PDF')) });
   }
   const base = r => r.file.replace(/\.(jar|zip|class)$/i, '');
+
+  // ---- source downloads
+  const CLEAN_WORDS = [['strings', 'string decrypted', 'strings decrypted'], ['indy', 'hidden call resolved', 'hidden calls resolved'], ['proxies', 'proxy call inlined', 'proxy calls inlined'], ['flattened', 'flattened jump restored', 'flattened jumps restored'], ['branches', 'fake branch removed', 'fake branches removed'], ['throws', 'exception jump restored', 'exception jumps restored'], ['handlers', 'junk exception handler removed', 'junk exception handlers removed'], ['salts', 'key parameter solved', 'key parameters solved'], ['numbers', 'number restored', 'numbers restored'], ['blocksRemoved', 'junk block removed', 'junk blocks removed']];
+  const cleanedRows = c => CLEAN_WORDS.filter(([k]) => c[k]).map(([k, one, many]) => [fmtNum(c[k]), c[k] === 1 ? one : many]);
+  const cleanedText = c => cleanedRows(c).filter(x => !/decrypted/.test(x[1])).slice(0, 2).map(x => x.join(' ')).join(' · ') || 'cleaned';
+  app.cleanedText = cleanedText;
+  function openDownloads() {
+    const r = state.report, opt = { remap: !!(state.code ? state.code.opts.remap : r.mapping && !r.mapping.error), rename: state.code ? state.code.opts.rename : r.obf.nameScore >= 20 };
+    const d = r.deobf && r.deobf.classes ? r.deobf : null; let busy = false;
+    const note = h('div.dl-note', { 'aria-live': 'polite' }, d ? fmtNum(d.classes) + (d.classes === 1 ? ' class was' : ' classes were') + ' obfuscated and cleaned during the scan.' : 'No class needed deobfuscation, so the cleaned and plain versions are nearly the same.');
+    const bar = h('i');
+    const run = async (kind, btn) => {
+      if (busy) return; busy = true; const was = note.textContent, label = btn.textContent; btn.textContent = 'Working…'; const prev = progressCb;
+      progressCb = p => { if (p.scanId !== state.scanId) return; if (p.pct != null) bar.style.width = p.pct + '%'; if (p.msg) note.textContent = p.msg; };
+      try {
+        const extra = kind === 'source' ? [{ name: 'REPORT.md', data: markdown(r) }] : null;
+        const out = await api('export', { scanId: state.scanId, kind, o: opt, extra }); const name = base(r) + out.suffix;
+        download(name, out.blob || out.text, 'text/plain'); note.textContent = 'Saved ' + name + (out.count ? ' · ' + fmtNum(out.count) + ' files · ' + fmtBytes(out.blob.size) : '') + (out.failed ? ' · ' + out.failed + ' methods left as bytecode' : '');
+      } catch (e) { note.textContent = was; toast('Download failed: ' + e.message, true); }
+      progressCb = prev; btn.textContent = label; bar.style.width = '0'; busy = false;
+    };
+    const row = (kind, title, ext, text) => h('div.dl', h('div', h('b', title, h('span.mono', ext)), h('p', text)), h('button.btn.sm', { 'aria-label': 'Download ' + title, on: { click: e => run(kind, e.currentTarget) } }, 'Download'));
+    const tg = (k, label, title) => h('label.chk', { title }, h('input', { type: 'checkbox', checked: opt[k], on: { change: e => { opt[k] = e.target.checked; } } }), label);
+    modal({ title: 'Download source code', wide: true, body: h('div',
+      h('div.dl-opts', tg('rename', 'Readable names', 'Replace names the obfuscator destroyed with descriptive ones'), state.report.mapping && !state.report.mapping.error || (state.code && state.code.mapLabel) ? tg('remap', 'Yarn names for Minecraft', 'Use the mappings active in the Code tab') : null),
+      row('source', 'Deobfuscated source', '.zip', 'Java files with strings decrypted, control flow restored and hidden calls resolved, plus resources, the report and a list of recovered strings.'),
+      row('raw', 'Plain decompiled source', '.zip', 'Exactly what the bytecode says, with nothing cleaned up. Useful for checking Unjar\'s work.'),
+      row('jar', 'Cleaned classes', '.jar', 'The original jar with deobfuscated bytecode, for opening in another decompiler. Meant for reading: changed classes will not pass Java\'s verifier.'),
+      row('strings', 'Decrypted strings', '.txt', 'Every recovered string with the class and method it came from.'),
+      row('tiny', 'Renaming table', '.tiny', 'Compiled names next to the readable names used here, in Tiny v2 format.'),
+      h('div.dl-bar', bar), note) });
+  }
+  app.openDownloads = openDownloads;
   function iocList(r) {
     const L = ['# ' + r.file, 'sha256 ' + r.hashes.sha256, 'sha1 ' + r.hashes.sha1, 'md5 ' + r.hashes.md5, ''];
     r.iocs.webhooks.forEach(w => L.push(w.url)); r.iocs.urls.filter(u => !benignUrl(u.value)).forEach(u => L.push(u.value)); r.iocs.ips.forEach(i => L.push(i.value)); r.iocs.wallets.forEach(w => L.push(w.value));
@@ -808,14 +846,16 @@
       ['overview', 'What Unjar does', [h('p', 'Unjar is a static analyzer for Minecraft mods and plugins. It opens the jar, decompiles the classes, decrypts strings that were hidden on purpose, and checks the result against behaviour rules and known malware families. It never runs the mod.'), h('p', 'It was built for players who were sent a "free client" or a "dupe mod" and want to know what it does, and for server owners and moderators who review uploads.')]],
       ['pipeline', 'The analysis pipeline', [h('h3', 'Unpacking'), h('p', 'The zip reader is written from scratch so it can report what other tools hide: data in front of the archive, entries whose local and central names differ, duplicate names, path traversal, and zip bombs. Nested jars (Fabric jar-in-jar, Forge jarjar, or jars hidden as other file types) are scanned recursively.'),
         h('h3', 'Class parsing'), h('p', 'Every class file is parsed: constant pool, fields, methods, code, exception tables, annotations, bootstrap methods, records and signatures. Mixin annotations are read to build the mixin map.'),
-        h('h3', 'String decryption'), h('p', 'A small JVM interpreter runs suspected decryptor methods (static methods that take constants and return a String) and static initialisers that fill string tables. It supports the pure parts of String, StringBuilder, Base64, Math, arrays and charsets, plus stack-trace keys used by Allatori and ZKM, with a hard step budget. It cannot touch files, the network or reflection.'),
+        h('h3', 'String decryption'), h('p', 'A small JVM interpreter runs suspected decryptor methods (static methods that take constants and return a String) and static initialisers that fill string tables. It models the harmless parts of the Java library: strings, collections, Base64, ciphers and digests, method handles, and the stack-trace keys used by Allatori. It has a hard step budget and cannot touch files, the network or your system.'),
+        h('h3', 'Deobfuscation'), h('p', 'Obfuscated classes are analysed as a graph before decompiling. Unjar works out which values are constant on every path, then removes branches that can never be taken, follows flattening dispatchers back to the original order, turns exception jumps back into plain jumps, resolves invokedynamic call sites to the method they really call, inlines proxy methods, solves key parameters passed between methods and drops junk handlers. Classes without signs of obfuscation are left exactly as compiled.'), h('p', 'It was tested on programs protected with reimplementations of published techniques from Zelix KlassMaster, Allatori, Skidfuscator, qProtect, Branchlock and Grunt, checking that the cleaned code still behaves the same. Commercial tools change between versions, so results on a real client vary.'),
+        h('h3', 'Names'), h('p', 'Original names are deleted by obfuscators, not hidden. Where a name survives as data (enum constants, source file attributes) it is put back. Everything else gets a descriptive name such as decryptString or HttpHelper1, applied consistently through class hierarchies. Turn this off with Readable names in the code viewer.'),
         h('h3', 'Decompiling'), h('p', 'Bytecode is turned back into Java: basic blocks, stack simulation, loops, conditionals with && and ||, switch, try/catch, ternaries, string concatenation and lambdas. Decrypted strings replace the decryptor calls and are marked with a comment.'),
         h('h3', 'Detection'), h('p', 'Rules look at strings, method calls, field accesses, referenced classes, archive structure and metadata. Combination rules require several behaviours, often in the same class or method, before they fire, which keeps legitimate mods from looking malicious just because they make HTTP requests.'),
         h('h3', 'Scoring'), h('p', 'Each finding adds weight by severity, with diminishing returns inside a category. 0 to 21 is clean, 22 to 44 is worth a look, and 45 or more is suspicious. Known families and stealer behaviour are malicious whatever the total.'),
         h('p', 'If the exact file is on Modrinth, the score is reduced. The full reduction needs a listed project with at least 100,000 downloads and a release that is three or more days old, because accounts get hijacked. A critical finding, a family match or a webhook cancels it.')]],
       ['webhooks', 'Webhooks', [h('p', 'Discord, Slack and Guilded webhooks and Telegram bot tokens are extracted from plain strings, decrypted strings, strings the decompiler assembled from concatenations, and text resources. If only the base URL is present, Unjar says so: the ID and token are then built at runtime and may appear on the decompiled line.'), h('p', 'Check status sends a GET request to the webhook URL; Delete sends DELETE. Both go directly from your browser to Discord and only when you press the button.')]],
       ['privacy', 'Privacy', [h('p', 'Your file is processed in this browser tab. It is not uploaded. History, if enabled, is stored in this browser\'s IndexedDB and can be cleared from the History page.'), h('p', 'Network requests Unjar can make: the SHA-1 of the file to api.modrinth.com (if "Verify against Modrinth" is on); Yarn mappings from meta.fabricmc.net and maven.fabricmc.net (only when you pick a Yarn version in the code viewer); webhook and Telegram checks (only when you click them). Fonts and scripts are served from this site.')]],
-      ['limits', 'Limitations', [h('p', 'Code that is downloaded after the mod starts is invisible until it is downloaded; Unjar flags the downloader, not the payload. Java-to-native protectors (JNIC, native-obfuscator) move logic into DLLs that cannot be decompiled here. Heavily flattened control flow may decompile with goto statements. Decryptors that depend on runtime state the emulator does not model stay encrypted, and the report says so.'), h('p', 'Verdicts are heuristics. Read the findings, and when in doubt, don\'t run it.')]],
+      ['limits', 'Limitations', [h('p', 'Code that is downloaded after the mod starts is invisible until it is downloaded; Unjar flags the downloader, not the payload. Java-to-native protectors (JNIC, native-obfuscator) move logic into DLLs that cannot be decompiled here. Control flow that cannot be fully restored may decompile with goto statements. Decryptors that depend on runtime state the emulator does not model stay encrypted, and the report says so.'), h('p', 'Verdicts are heuristics. Read the findings, and when in doubt, don\'t run it.')]],
       ['shortcuts', 'Keyboard shortcuts', [h('div.kv', h('div.k', 'Ctrl K'), h('div', 'Command palette: pages, report tabs, classes'), h('div.k', 'Ctrl O'), h('div', 'Open a file'), h('div.k', '1 – 9'), h('div', 'Switch report tabs'), h('div.k', 'Esc'), h('div', 'Close dialogs'))]]
     ];
     clear(main).append(h('div.page', h('div.wrap', pageHead('D', 'Documentation', 'How Unjar works'),
@@ -865,6 +905,7 @@
     if (state.report) {
       TABS.forEach(([k, l], i) => add('Report', l, () => { location.hash = '#/report/' + k; }, String(i + 1)));
       add('Action', 'Export report…', () => exportMenu());
+      add('Action', 'Download source code…', () => openDownloads());
       state.report.classes.forEach(c => add('Class', dots(c.name), () => openCode(c.name, {}), c.risk ? ['', 'low', 'medium', 'high', 'critical'][c.risk] : ''));
       state.report.iocs.webhooks.forEach(w => add('Webhook', w.url, () => { location.hash = '#/report/webhooks'; }));
     }
