@@ -452,6 +452,7 @@ select.in { padding-right: 28px; appearance: none; background-color: var(--code-
 @media (max-width: 1000px) {
   .cols { grid-template-columns: minmax(0, 1fr); gap: 36px; }
 }
+@media (max-width: 920px) { .hero h1 { font-size: 56px; margin: 0; } }
 @media (max-width: 760px) {
   .wrap { padding: 0 16px; }
   .top .wrap { flex-wrap: wrap; height: auto; gap: 0 20px; padding-top: 8px; }
@@ -499,6 +500,11 @@ select.in { padding-right: 28px; appearance: none; background-color: var(--code-
   .drop { flex-wrap: wrap; }
   .drop .btn { margin-left: 0; }
   .box { overflow-x: auto; }
+}
+@media (max-width: 350px) {
+  .shelf { grid-template-columns: repeat(5, minmax(0, 1fr)); background-position: 0 60px, 0 64px, 0 74px; font-size: 10px; }
+  .shelf .jar { width: 50px; height: 60px; }
+  .page { overflow-wrap: anywhere; overflow-x: clip; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 @media print {
