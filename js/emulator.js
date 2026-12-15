@@ -213,7 +213,8 @@
       const popArgs = ds => { const a = new Array(ds.length); for (let k = ds.length - 1; k >= 0; k--) a[k] = popD(ds[k]); return a; };
       let i = fr.i;
       const jump = t => { const k = idx.get(t); if (k === undefined) throw new Bail('bad jump'); i = k; };
-      const num = v => { if (typeof v !== 'number') throw new Bail('branch on an unknown value'); return v; };
+      // in sandbox mode (this.guess) an unknown condition picks a path instead of giving up
+      const num = (v, x) => { if (typeof v !== 'number') { if (this.guess && x) return this.guess(x, v); throw new Bail('branch on an unknown value'); } return v; };
       for (;;) {
         if (++this.steps > this.limit) throw new Bail('step limit');
         this.spent++;
@@ -298,25 +299,25 @@
           case 117: { const a = popW(); pushW(isU(a) ? a : L(-a)); break; }
           case 119: { const a = popW(); pushW(isU(a) ? a : -a); break; }
           case 132: { const v = locals[x.idx]; locals[x.idx] = typeof v === 'number' ? (v + x.inc) | 0 : unk('I'); break; }
-          case 153: if (num(pop()) === 0) jump(x.target); break;
-          case 154: if (num(pop()) !== 0) jump(x.target); break;
-          case 155: if (num(pop()) < 0) jump(x.target); break;
-          case 156: if (num(pop()) >= 0) jump(x.target); break;
-          case 157: if (num(pop()) > 0) jump(x.target); break;
-          case 158: if (num(pop()) <= 0) jump(x.target); break;
+          case 153: if (num(pop(), x) === 0) jump(x.target); break;
+          case 154: if (num(pop(), x) !== 0) jump(x.target); break;
+          case 155: if (num(pop(), x) < 0) jump(x.target); break;
+          case 156: if (num(pop(), x) >= 0) jump(x.target); break;
+          case 157: if (num(pop(), x) > 0) jump(x.target); break;
+          case 158: if (num(pop(), x) <= 0) jump(x.target); break;
           case 159: case 160: case 161: case 162: case 163: case 164: {
-            const b = num(pop()), a = num(pop());
+            const b = num(pop(), x), a = num(pop(), x);
             if (op === 159 ? a === b : op === 160 ? a !== b : op === 161 ? a < b : op === 162 ? a >= b : op === 163 ? a > b : a <= b) jump(x.target); break;
           }
           case 165: case 166: {
             const b = pop(), a = pop(); let same = a === b;
-            if (!same && (isU(a) || isU(b))) { const o = isU(a) ? b : a, u = isU(a) ? a : b; if (!(o === null && u.nn)) throw new Bail('branch on an unknown value'); }
+            if (!same && (isU(a) || isU(b))) { const o = isU(a) ? b : a, u = isU(a) ? a : b; if (!(o === null && u.nn)) { if (!this.guess) throw new Bail('branch on an unknown value'); same = !!this.guess(x, u); } }
             if (same === (op === 165)) jump(x.target); break;
           }
           case 167: case 200: jump(x.target); break;
           case 168: case 201: push({ RET: i }); jump(x.target); break;
           case 169: { const r = locals[x.idx]; if (!r || r.RET === undefined) throw new Bail('bad ret'); i = r.RET; break; }
-          case 170: case 171: { const t = x.map.get(num(pop())); jump(t !== undefined ? t : x.def); break; }
+          case 170: case 171: { const t = x.map.get(num(pop(), x)); jump(t !== undefined ? t : x.def); break; }
           case 172: case 174: case 176: return pop();
           case 173: case 175: return popW();
           case 177: return undefined;
@@ -337,7 +338,7 @@
             pushD(v, pd.ret); break;
           }
           case 186: { const r = cp[x.cpi], pd = x.pd || (x.pd = parseMethodDesc(r.desc)); pushD(this.indy(cf, r, pd, popArgs(pd.args)), pd.ret); break; }
-          case 187: { const n = cp[x.cpi].name; if (this.provider(n)) { this.initClass(n); push({ OBJ: n, f: Object.create(null) }); } else push(J.alloc(this, n)); break; }
+          case 187: { const n = cp[x.cpi].name; if (this.provider(n)) { this.initClass(n); push({ OBJ: n, f: Object.create(null) }); } else push(this.alloc(n)); break; }
           case 188: case 189: {
             const n = pop(), t = op === 188 ? x.atype : c2d(cp[x.cpi].name); if (isU(n)) { push(unkObj('[' + t)); break; }
             if (n < 0) throw this.jthrow('java/lang/NegativeArraySizeException'); if (n > 1 << 22) throw new Bail('array size');
@@ -353,7 +354,7 @@
             const mk = (l, d) => { const et = d.slice(1); return arr(et, Array.from({ length: dims[l] }, () => l + 1 < dims.length ? mk(l + 1, et) : zero(et))); };
             push(mk(0, cp[x.cpi].name)); break;
           }
-          case 198: case 199: { const v = pop(); if (isU(v) && !v.nn) throw new Bail('branch on an unknown value'); if ((v === null || v === undefined) === (op === 198)) jump(x.target); break; }
+          case 198: case 199: { let v = pop(); if (isU(v) && !v.nn) { if (!this.guess) throw new Bail('branch on an unknown value'); v = this.guess(x, v, true) ? v : null; } if ((v === null || v === undefined) === (op === 198)) jump(x.target); break; }
           default: throw new Bail('unsupported opcode ' + x.name);
         }
       }
@@ -383,6 +384,7 @@
         if (t && t.m.code) return this.invoke(t.cf, t.m, a, self);
         owner = this.libBase(op === 183 ? owner : self.OBJ) || owner;
       }
+      if (this.onCall) { const r = this.onCall(op, owner, name, desc, self, a); if (r !== NOSUP) return r; }
       if (isU(self)) { this.escape(a); return this.unkRet(desc); }
       const h = J.handler(self, self && this.typeOf(self), owner);
       let v = h ? h(this, name, desc, self, a, owner) : NOSUP;
@@ -391,6 +393,7 @@
       this.escape(a); if (name === '<init>') { if (self.OBJ) self.unkf = true; return undefined; }
       return this.unkRet(desc);
     }
+    alloc(n) { return J.alloc(this, n); }
     escape(a) { for (const v of a) if (v && v.A && v.t.length === 1) v.taint = true; } // an unknown callee may have written to it
     unkRet(desc) { const r = desc.slice(desc.indexOf(')') + 1); return r === 'V' ? undefined : unk(r); }
     callLambda(l, a, desc) {
@@ -416,7 +419,7 @@
         case 3: if (args[0] && args[0].f) args[0].f[name + ':' + desc] = args[1]; return undefined;
         case 4: this.putStatic(owner, name, desc, args[0], 'handle'); return undefined;
         case 6: return this.call(184, owner, name, desc, null, args);
-        case 8: { const o = this.provider(owner) ? (this.initClass(owner), { OBJ: owner, f: Object.create(null) }) : J.alloc(this, owner); this.call(183, owner, name, desc, o, args); return o.NEWSTR ? o.val : o; }
+        case 8: { const o = this.provider(owner) ? (this.initClass(owner), { OBJ: owner, f: Object.create(null) }) : this.alloc(owner); this.call(183, owner, name, desc, o, args); return o.NEWSTR ? o.val : o; }
         default: return this.call(h.kind === 7 ? 183 : 182, owner, name, desc, args[0], args.slice(1));
       }
     }

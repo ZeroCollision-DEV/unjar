@@ -249,7 +249,10 @@
       const ctor = inits[0], ins = disassemble(ctor.code.code), pos = new Map(), ds = parseMethodDesc(ctor.desc).args; let sl = 1; ds.forEach((d, i) => { pos.set(sl, i); sl += cat(d); });
       const load = x => x && x.op >= 21 && x.op <= 45 && pos.has(x.idx) ? pos.get(x.idx) : -1, given = i => { const q = e.args[i]; return q.k === 'this' ? (part && part.anon ? '\u0002' : simple(cf.name) + '.this') : q.k === 'local' ? q.name : isPure(q) ? printExpr(q, P, 14) : '\u0002'; };
       const subst = new Map(); let k = 0; const grab = () => { while (ins[k] && ins[k].op === 42 && load(ins[k + 1]) >= 0 && ins[k + 2] && ins[k + 2].op === 181 && a.cp[ins[k + 2].cpi].owner === a.name && (a.fields.find(f => f.name === a.cp[ins[k + 2].cpi].name) || { access: 0 }).access & ACC.SYNTHETIC) { subst.set(a.cp[ins[k + 2].cpi].name, given(load(ins[k + 1]))); k += 3; } };
-      grab(); if (!ins[k] || ins[k].op !== 42) return null; k++; const sup = []; while (load(ins[k]) >= 0) { sup.push(load(ins[k])); k++; } if (!ins[k] || ins[k].op !== 183 || a.cp[ins[k].cpi].owner !== a.superName || parseMethodDesc(a.cp[ins[k].cpi].desc).args.length !== sup.length) return null; k++; grab();
+      grab(); if (!ins[k] || ins[k].op !== 42) return null; k++; const sup = []; while (load(ins[k]) >= 0) { sup.push(load(ins[k])); k++; }
+      let nulls = 0; while (ins[k] && ins[k].op === 1) { nulls++; k++; } // older javac passes null for a synthetic "access" parameter
+      if (!ins[k] || ins[k].op !== 183 || a.cp[ins[k].cpi].owner !== a.superName) return null;
+      { const sd = parseMethodDesc(a.cp[ins[k].cpi].desc).args; if (sd.length !== sup.length + nulls || sd.slice(sup.length).some(d => !/\$\d+;$/.test(d))) return null; } k++; grab();
       const own = { imports, taken, inlined, kept, pkg: thisPkg, chain: chain.concat(a.name), anon: true, subst, up: part && part.subst, outer: P.outer, rest: ins[k] && ins[k].op !== 177 }; const r = decompileClass(a, Object.assign({}, opts, { part: own })); if (r.stats.failed) return null;
       const text = r.body.join('\n'), nm = simple(a.name).replace(/[$.]/g, '\\$&'); if (/[\u0001\u0002]/.test(text) || new RegExp('(^|[^\\w$])' + nm + '(?![\\w$])').test(text)) return null;
       stats.gotos += r.stats.gotos; let sig = null; if (typeof a.attrs.Signature === 'string') { try { const q = sigParser(a.attrs.Signature, simple).cls(); sig = q.ifs.length ? q.ifs[0] : q.sup; } catch (err) {} }
@@ -289,6 +292,8 @@
     /** Enum and record members the compiler generates; printing them would not compile. */
     const implied = m => {
       if (isEnum && (m.access & ACC.STATIC) && ((m.name === 'values' && m.desc === '()[L' + cf.name + ';') || (m.name === 'valueOf' && m.desc === '(Ljava/lang/String;)L' + cf.name + ';') || (m.name === '$values' && m.access & ACC.SYNTHETIC))) return true;
+      // older javac: a synthetic constructor taking an extra anonymous-class parameter, used only by nested bodies
+      if (m.name === '<init>' && m.access & ACC.SYNTHETIC && /L[^;]*\$\d+;\)V$/.test(m.desc)) return true;
       if (m.access & ACC.BRIDGE && m.access & ACC.SYNTHETIC && m.code && !(m.access & ACC.STATIC)) { // only forwards to the method with the precise types
         let ins; try { ins = disassemble(m.code.code); } catch (e) { return false; } const calls = ins.filter(x => x.op >= 182 && x.op <= 186), c = calls.length === 1 && cf.cp[calls[0].cpi]; if (c && c.name === m.name && (c.owner === cf.name || c.owner === cf.superName) && ins.every(x => x.op <= 45 || x.op === 192 || x === calls[0] || (x.op >= 172 && x.op <= 177))) return true;
       }
@@ -353,6 +358,10 @@
         lines2 = r.lines; if (r.gotos) stats.gotos += r.gotos;
         if (part && part.anon && m.name === '<init>') { lines2 = lines2.filter(l => !/^(super\(.*\);|[^="(]* = \u0001\d+;)$/.test(l)); header = ''; }
         if (m.name === '<clinit>' && !lines2.length) { body.length = ml; memberLines.length = l0; continue; }
+        if (m.name === '<init>') { // javac also assigns a constant-initialised final field in each constructor; the field line already says it
+          const fixed = new Set(cf.fields.filter(f => !(f.access & ACC.STATIC) && (f.access & ACC.FINAL) && f.attrs.ConstantValue).map(f => mapField(cf.name, f.name, f.desc)));
+          if (fixed.size) lines2 = lines2.filter(l => { const q = /^this\.([\w$]+) = [^;]*;$/.exec(l); return !(q && fixed.has(q[1])); });
+        }
       } catch (e) {
         stats.failed++;
         lines2 = ['// Decompilation failed: ' + e.message, '// Bytecode:'].concat(bytecodeLines(cf, m).map(l => '//   ' + l));
@@ -1990,6 +1999,21 @@
     return s.s;
     function wrap(r, prec) { return prec < (minPrec || 0) ? '(' + r + ')' : r; }
   }
+  /** Arguments as text; int constants going to byte/short/char parameters get the cast javac wants. */
+  function argsText(args, desc, P, skip) {
+    let ds = null; if (desc) try { ds = parseMethodDesc(desc).args; } catch (x) { ds = null; }
+    // a trailing null for a parameter typed as an anonymous class only selects a synthetic access constructor
+    if (ds && ds.length === args.length && /\$\d+;$/.test(ds[ds.length - 1]) && args.length && args[args.length - 1] && args[args.length - 1].k === 'lit' && args[args.length - 1].v === null) args = args.slice(0, -1);
+    return args.slice(skip || 0).map((a, i) => {
+      const d = ds && ds[i + (skip || 0)];
+      if (d && a && a.k === 'lit' && typeof a.v === 'number' && a.jt !== d) {
+        if (d === 'C' && a.v >= 0 && a.v <= 0xffff) return charLit(a.v);
+        if (d === 'B' && a.v >= -128 && a.v <= 127) return '(byte) ' + (a.v < 0 ? '(' + a.v + ')' : a.v);
+        if (d === 'S' && a.v >= -32768 && a.v <= 32767) return '(short) ' + (a.v < 0 ? '(' + a.v + ')' : a.v);
+      }
+      return pe(a, P).s;
+    }).join(', ');
+  }
   function pe(e, P) {
     const sub = (x, prec) => { const r = pe(x, P); return r.p < prec ? '(' + r.s + ')' : r.s; };
     const R = (s, p) => ({ s, p });
@@ -2017,14 +2041,14 @@
       }
       case 'call': {
         const n = P.mapMethod ? P.mapMethod(e.owner, e.name, e.desc) : e.name;
-        const args = e.args.map(a => pe(a, P).s).join(', ');
+        const args = argsText(e.args, e.desc, P);
         if (e.static || !e.obj) return R(P.simple(e.owner) + '.' + n + '(' + args + ')', 14);
         if (e.special === 'super') return R('super.' + n + '(' + args + ')', 14);
         return R(sub(e.obj, 14) + '.' + n + '(' + args + ')', 14);
       }
-      case 'ctorcall': if (e.args.length && e.args[0].k === 'local' && P.outerOf && P.outerOf(e.owner) && /\.this$/.test(e.args[0].name)) return R(e.kind + '(' + e.args.slice(1).map(a => pe(a, P).s).join(', ') + ')', 14); return R(e.kind + '(' + e.args.map(a => pe(a, P).s).join(', ') + ')', 14);
+      case 'ctorcall': if (e.args.length && e.args[0].k === 'local' && P.outerOf && P.outerOf(e.owner) && /\.this$/.test(e.args[0].name)) return R(e.kind + '(' + argsText(e.args, e.desc, P, 1) + ')', 14); return R(e.kind + '(' + argsText(e.args, e.desc, P) + ')', 14);
       case 'new': {
-        const args = e.args.map(a => pe(a, P).s).join(', ');
+        const args = argsText(e.args, e.desc, P);
         const n = P.simple(e.cls);
         const anon = /\$\d+$/.test(e.cls), inl = P.anonBody && !/^java/.test(e.cls) ? P.anonBody(e, P) : null;
         if (inl) return R('new ' + inl.type + '(' + inl.args.join(', ') + ') {' + (inl.lines.length ? '\n' + inl.lines.join('\n') + '\n' : '') + '}', 14);

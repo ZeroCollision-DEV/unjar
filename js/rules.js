@@ -190,7 +190,7 @@
       desc: 'Opens jars for writing and walks mod folders. fractureiser spread by injecting itself into every jar it found.',
       fp: 'Mod-pack updaters (rare).',
       all: [C('java/util/jar/JarOutputStream', 'java/util/zip/ZipOutputStream'), S(/\.jar$/i, /[\\/]mods[\\/]?$/i, /^mods$/), R('java/nio/file/Files.walk', 'java/nio/file/Files.walkFileTree', 'java/io/File.listFiles')] },
-    { id: 'self-delete', sev: 'medium', cat: 'persist', title: 'Deletes files on exit / self-removal',
+    { id: 'self-delete', sev: 'low', cat: 'persist', title: 'Deletes files on exit / self-removal',
       desc: 'Schedules files for deletion when the JVM exits or deletes its own jar to remove traces.',
       fp: 'Temp-file cleanup.', any: [R('java/io/File.deleteOnExit'), X(ctx => ctx.strMatch(/getProtectionDomain|getCodeSource/).length && ctx.refHas('java/io/File.delete') ? ctx.strMatch(/getProtectionDomain|getCodeSource/) : [])] },
 
@@ -198,7 +198,7 @@
     { id: 'autorun', sev: 'critical', cat: 'persist', title: 'Startup persistence',
       desc: 'Writes to Windows Run keys or the Startup folder, creates scheduled tasks, LaunchAgents, systemd units, cron jobs or shell rc files so it runs again after reboot.',
       fp: 'None known for Minecraft mods.',
-      any: [S(/CurrentVersion\\+Run/i, /Start Menu\\+Programs\\+Startup/i, /\\Startup\\?$/i, /Programs\/Startup/i, /schtasks/i, /\breg(\.exe)?\s+add\b/i, /LaunchAgents/i, /systemd[\\/](system|user)/i, /\.config\/systemd/i, /\bcrontab\b/, /(^|[\\/~\s"'])\.(bashrc|zshrc|bash_profile|zprofile|profile)(?![\w.])/i, /AutoStartMini/i, /\\Microsoft\\Windows\\Start Menu/i, /HKEY_CURRENT_USER|HKCU\\/i, /New-ScheduledTask|Register-ScheduledTask/i)] },
+      any: [S(/CurrentVersion\\+Run/i, /Start Menu\\+Programs\\+Startup/i, /\\Startup\\?$/i, /Programs\/Startup/i, /schtasks/i, /\breg(\.exe)?\s+add\b/i, /(?<!\/System\/)Library\/LaunchAgents\/?(?!\s+does not)|~\/Library\/LaunchAgents/i, /systemd[\\/](system|user)/i, /\.config\/systemd/i, /\bcrontab\b/, /(^|[\\/~\s"'])\.(bashrc|zshrc|bash_profile|zprofile|profile)(?![\w.])/i, /AutoStartMini/i, /\\Microsoft\\Windows\\Start Menu/i, /HKEY_CURRENT_USER|HKCU\\/i, /New-ScheduledTask|Register-ScheduledTask/i)] },
     { id: 'defender-tamper', sev: 'critical', cat: 'persist', title: 'Tampers with antivirus',
       desc: 'Adds Windows Defender exclusions or disables real-time protection.',
       fp: 'None.', any: [S(/Add-MpPreference/i, /Set-MpPreference/i, /ExclusionPath/i, /DisableRealtimeMonitoring/i, /Windows Defender/i, /MsMpEng/i, /WinDefend/i)] },
@@ -541,38 +541,121 @@
     return { level: 'partial', high: 1, rest: 0.75, why: !listed ? 'the project is not publicly listed' : !(ageH >= TRUST_AGE_H) ? 'the release is less than three days old' : 'the project has few downloads' };
   }
 
-  function score(findings, families, trust) {
-    const base = rawScore(findings, families, null);
+  /* ---------- scoring ----------
+   * Each finding adds points: its severity, times how sure we are it is the mod's own doing.
+   *  - Seen running in the sandbox from startup: counts fully, and more.
+   *  - Only inside a well-known library the jar bundles (Netty, JNA, OSHI...): counts a quarter.
+   *  - Trust from an exact Modrinth match lowers everything but critical findings.
+   * Points per category have diminishing returns so twenty weak hints never equal one proof.
+   * The verdict needs proof for "malicious": a known family, a decisive finding, or something
+   * the sandbox watched happen. The score then sits inside the verdict's band by strength,
+   * so two malicious files no longer both read "85". */
+  const LIB_PREFIXES = ['com/sun/jna/', 'oshi/', 'io/netty/', 'org/apache/', 'com/google/', 'org/slf4j/', 'org/bouncycastle/', 'kotlin/', 'kotlinx/', 'okhttp3/', 'okio/', 'org/jetbrains/', 'com/fasterxml/', 'org/yaml/', 'org/json/', 'it/unimi/', 'org/lwjgl/', 'org/joml/', 'net/fabricmc/loader/', 'net/fabricmc/fabric/', 'net/fabricmc/api/', 'org/spongepowered/', 'com/llamalad7/', 'org/objectweb/asm/', 'com/mojang/', 'com/ibm/icu/', 'net/jpountz/', 'com/github/benmanes/', 'org/xerial/', 'org/sqlite/', 'com/zaxxer/', 'org/mariadb/', 'com/mysql/', 'org/postgresql/', 'org/h2/', 'com/microsoft/aad/', 'com/nimbusds/', 'org/tukaani/', 'com/github/luben/', 'org/brotli/', 'net/kyori/', 'org/checkerframework/', 'jakarta/', 'javax/annotation/', 'org/eclipse/', 'com/squareup/', 'dev/architectury/', 'me/shedaniel/', 'com/terraformersmc/', 'joptsimple/', 'com/jcraft/', 'com/electronwill/', 'org/tomlj/', 'com/moandjiezana/', 'io/github/classgraph/', 'org/reflections/', 'javassist/', 'net/bytebuddy/', 'org/javassist/', 'org/lz4/', 'com/ibm/', 'org/codehaus/', 'org/mozilla/', 'org/graalvm/', 'com/oracle/', 'org/openjdk/', 'org/antlr/', 'gnu/trove/', 'org/joda/', 'org/hamcrest/', 'org/junit/', 'net/java/games/', 'paulscode/', 'com/typesafe/', 'org/msgpack/', 'com/esotericsoftware/', 'org/luaj/', 'party/iroiro/', 'io/sentry/', 'com/github/oshi/', 'club/minnced/discord/rpc/', 'de/jcm/discordgamesdk/', 'com/jagrosh/discordipc/'];
+  const libOf = c => { if (!c) return null; for (const p of LIB_PREFIXES) if (c.startsWith(p)) return p; return null; };
+  /** Share of a finding's evidence that sits inside bundled well-known libraries. A prefix only counts
+   *  when the jar really carries that library (enough classes), so a lone com/google/Evil does not hide. */
+  function libraryShare(f, libCount) {
+    if (f.cat === 'family' || f.cat === 'integrity') return 0;
+    let inLib = 0, total = 0; const names = new Set();
+    for (const e of f.evidence || []) for (const l of e.locs || []) if (l.cls) { total++; const p = libOf(l.cls); if (p && (libCount[p] || 0) >= 12) { inLib++; names.add(p.replace(/\/$/, '').replace(/\//g, '.')); } }
+    return total ? { share: inLib / total, names: [...names] } : 0;
+  }
+  const DECISIVE = ['credential-exfil-chain', 'remote-classload', 'discord-token', 'browser-creds', 'crypto-wallets', 'clipper', 'miner', 'etherhiding', 'trojanized-mod', 'defender-tamper', 'autorun', 'embedded-payload-b64', 'injection-discord-exodus', 'jar-infection', 'run-exfil', 'run-steal', 'run-session-send', 'run-persist', 'run-load-remote', 'run-exec-bad', 'run-handoff'];
+
+  /** Turns what the sandbox saw into findings. Only things that happened from startup, or that
+   *  produced a concrete stolen-data target, count; the rest stays in the behaviour timeline. */
+  function behaviourFindings(b) {
+    if (!b || !b.events) return [];
+    const out = new Map();
+    const CAT = { exfil: 'exfil', steal: 'credential', session: 'credential', exec: 'exec', load: 'exec', persist: 'persist', drop: 'exec', network: 'network', download: 'exec', surveil: 'surveil', finance: 'finance', recon: 'recon', native: 'exec', evasion: 'persist', file: 'recon', reflect: 'obf', thread: 'mod' };
+    for (const e of b.events) {
+      const startup = e.when !== 'not reached from startup', concrete = e.detail && !/^\?$|^(GET|POST|PUT) \?/.test(e.detail);
+      if (e.sev === 'info' || e.sev === 'low') continue;
+      if (!startup && !(e.sev === 'critical' && concrete)) continue;
+      const lazy = e.when === 'when one of its classes is first used';
+      if (e.kind === 'network' && !concrete) continue;
+      let id = 'run-' + e.kind;
+      if (e.kind === 'exfil' && /Minecraft login/.test(e.title) && !/webhook|Telegram/i.test(e.title)) id = 'run-session-send';
+      if (e.kind === 'load' && /internet/.test(e.title)) id = 'run-load-remote';
+      if (e.kind === 'exec' && /dangerous/.test(e.title)) id = 'run-exec-bad';
+      if (e.kind === 'exec' && /hands it your Minecraft login/.test(e.title)) id = 'run-handoff';
+      let sev = e.sev;
+      if (!startup) sev = 'high';                                    // real values, but nothing showed it runs on its own
+      else if (lazy && sev !== 'critical') sev = sev === 'high' ? 'medium' : 'low';
+      if (e.kind === 'session' && sev === 'critical') sev = 'high';   // reading the token alone is what many legit account mods do
+      const key = id + '|' + e.title;
+      let f = out.get(key);
+      if (!f) {
+        f = { id, run: true, sev, cat: CAT[e.kind] || 'mod', catName: CATS[CAT[e.kind] || 'mod'], title: (startup ? 'Seen running: ' : 'Sandbox found code that ') + (startup ? e.title.charAt(0).toLowerCase() + e.title.slice(1) : e.title.charAt(0).toLowerCase() + e.title.slice(1)),
+          desc: startup ? 'Unjar started the mod in its sandbox (a pretend computer, nothing real is touched) and watched this happen ' + e.when + '.' : 'The sandbox ran this method directly. Nothing at startup was seen calling it, so it may wait for a command or a condition the sandbox could not meet.',
+          fp: 'The sandbox guesses at values it cannot know, so a branch may run that would not run for real. Read the code at the location shown.', evidence: [] };
+        out.set(key, f);
+      }
+      if (f.evidence.length < 8) f.evidence.push({ value: e.detail || e.title, locs: e.at ? [{ cls: e.at.cls, m: e.at.m }] : [], how: 'sandbox' });
+    }
+    return Array.from(out.values());
+  }
+
+  function score(findings, families, trust, extra) {
+    const base = rawScore(findings, families, null, extra);
     if (!trust || trust.level === 'none') return Object.assign(base, trust ? { trust } : {});
-    const out = rawScore(findings, families, trust);
+    const out = rawScore(findings, families, trust, extra);
     out.base = base.score; out.trust = trust;
+    out.parts.push({ label: 'Verified Modrinth release', points: out.score - base.score });
     return out;
   }
-  function rawScore(findings, families, trust) {
+  function rawScore(findings, families, trust, extra) {
+    extra = extra || {};
+    const libCount = {};
+    for (const c of extra.classNames || []) { const p = libOf(c); if (p) libCount[p] = (libCount[p] || 0) + 1; }
     let sum = 0;
-    const perCat = {};
-    for (const f of findings) {
+    const perCat = {}, weights = [];
+    const ordered = findings.slice().sort((a, b) => SEV[b.sev] - SEV[a.sev]);
+    for (const f of ordered) {
       let w = SEV[f.sev];
-      // diminishing returns inside a category
+      const lib = libraryShare(f, libCount);
+      if (lib && lib.share > 0) { w *= 1 - 0.75 * lib.share; f.library = lib.share >= 0.99 ? lib.names : null; }
+      if (f.run) w *= 1.25;
+      if (f.cat === 'family') w *= 4; // a signature match is the strongest evidence there is
       perCat[f.cat] = (perCat[f.cat] || 0) + 1;
       w = w / Math.sqrt(perCat[f.cat]);
       if (trust && f.sev !== 'critical') w *= f.sev === 'high' ? trust.high : trust.rest;
-      sum += w;
+      weights.push({ f, w }); sum += w;
     }
-    let s = Math.round(100 * (1 - Math.exp(-sum / 55)));
-    const fam = families.filter(f => !f.partial);
-    if (fam.length) s = Math.max(s, fam.some(f => f.confidence === 'confirmed' || f.confidence === 'high') ? 99 : 92);
-    const crit = findings.filter(f => f.sev === 'critical');
-    if (crit.length) s = Math.max(s, 78 + Math.min(crit.length * 4, 18));
+    const fam = families.filter(f => !f.partial), sureFam = fam.some(f => f.confidence === 'confirmed' || f.confidence === 'high');
+    const crit = findings.filter(f => f.sev === 'critical' && !f.library);
+    const decisive = crit.filter(c => DECISIVE.includes(c.id));
+    const risk = 100 * (1 - Math.exp(-sum / 55));
     let verdict;
-    if (fam.length || crit.some(c => ['credential-exfil-chain', 'remote-classload', 'discord-token', 'browser-creds', 'crypto-wallets', 'clipper', 'miner', 'etherhiding', 'trojanized-mod', 'defender-tamper', 'autorun', 'embedded-payload-b64', 'injection-discord-exodus'].includes(c.id))) verdict = 'malicious';
-    else if (s >= 45 || crit.length) verdict = 'suspicious';
-    else if (s >= 22) verdict = 'review';
+    if (fam.length || decisive.length) verdict = 'malicious';
+    else if (risk >= 45 || crit.length) verdict = 'suspicious';
+    else if (risk >= 22) verdict = 'review';
     else verdict = 'clean';
-    if (verdict === 'malicious') s = Math.max(s, 85);
-    if (verdict === 'suspicious') s = Math.min(s, 79); // keep the score inside the band of its verdict
-    return { score: Math.min(s, 100), verdict };
+    // place the score inside its verdict's band by strength of evidence
+    const strength = 1 - Math.exp(-(sum + (fam.length ? (sureFam ? 160 : 90) : 0) + decisive.length * 25) / 140);
+    let s;
+    if (verdict === 'malicious') s = 80 + 20 * strength;
+    else if (verdict === 'suspicious') s = Math.min(79, Math.max(45, risk, crit.length ? 50 + 6 * crit.length : 0));
+    else s = risk;
+    s = Math.round(Math.min(s, 100));
+    // what made the score: each category's share, in points
+    const byCat = new Map();
+    for (const { f, w } of weights) { const k = f.cat; const e = byCat.get(k) || { label: CATS[k] || k, w: 0, n: 0, run: 0 }; e.w += w; e.n++; if (f.run) e.run++; byCat.set(k, e); }
+    const totalW = sum || 1, parts = [];
+    for (const e of [...byCat.values()].sort((a, b) => b.w - a.w)) parts.push({ label: e.label, points: Math.round(s * e.w / totalW), findings: e.n, seen: e.run });
+    if (fam.length && !parts.some(p => p.label === CATS.family)) parts.unshift({ label: CATS.family, points: s, findings: fam.length });
+    // how sure we are of the number
+    const b = extra.behaviour, ranStartup = b && b.entries && b.entries.some(e => e.status === 'ok');
+    const seen = findings.some(f => f.run && f.sev !== 'medium');
+    const obf = extra.obf || {}, heavyObf = (obf.nameScore || 0) > 0.5 || (obf.obfuscators || []).length > 0;
+    let confidence = 'medium', why = 'Based on what the code contains.';
+    if (sureFam) { confidence = 'high'; why = 'Matches a known malware family.'; }
+    else if (seen) { confidence = 'high'; why = 'The sandbox watched the risky behaviour happen.'; }
+    else if (verdict === 'clean' && !heavyObf && ranStartup) { confidence = 'high'; why = 'Readable code, and its startup ran cleanly in the sandbox.'; }
+    else if (heavyObf && (obf.decryptorCandidates || []).length) { confidence = 'low'; why = 'The code is obfuscated and some of it could not be decoded.'; }
+    else if (heavyObf) { confidence = 'medium'; why = 'The code is obfuscated; the decoded parts were checked.'; }
+    return { score: s, verdict, parts, confidence, confidenceWhy: why, risk: Math.round(risk) };
   }
 
-  root.URules = { RULES, CATS, SEV, evaluate, score, trustOf, extractIOCs };
+  root.URules = { RULES, CATS, SEV, evaluate, score, trustOf, extractIOCs, behaviourFindings, libOf };
 })(typeof self !== 'undefined' ? self : this);

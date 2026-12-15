@@ -56,12 +56,10 @@
         h('button.ibtn', { title: 'Light or dark', 'aria-label': 'Switch between light and dark', on: { click: toggleTheme } }, icon('sun')),
         h('button.ibtn', { title: 'Settings', 'aria-label': 'Settings', on: { click: openSettings } }, icon('gear'))))));
   }
-  const PAGE_SCENE = { history: 'desert', families: 'night', docs: 'day', rules: 'cave', versions: 'meadow' }, VERDICT_SCENE = { malicious: 'cave', suspicious: 'night', review: 'sunset', clean: 'meadow' };
   function setScene(page) {
     if (page === 'scan') UScene.set('cave', 'full');
-    else if (page === 'report' && state.report) UScene.set(VERDICT_SCENE[state.report.verdict.verdict], 'strip');
-    else if (PAGE_SCENE[page]) UScene.set(PAGE_SCENE[page], 'strip');
-    else UScene.set(UScene.home(settings.scene, settings.theme), 'hero');
+    else if (!page) UScene.set(UScene.home(settings.theme), 'hero');
+    else UScene.set(null, 'none');
   }
   function markNav() { const r = '#/' + (location.hash.replace(/^#\/?/, '').split('/')[0] || ''); $$('.nav a').forEach(a => a.classList.toggle('on', a.dataset.nav === r || (/^#\/(report|scan)$/.test(r) && a.dataset.nav === '#/'))); }
   function footer() {
@@ -167,7 +165,7 @@
   // ------------------------------------------------------------------ home
   const FAQ = [
     ['Is my file uploaded?', 'No. The jar is opened by JavaScript in this tab. If the Modrinth check is on, only the file\'s SHA-1 hash is sent to modrinth.com.'],
-    ['Can a clean result be wrong?', 'Yes. Unjar reads code without running it, so it can miss code that is downloaded later or hidden in native libraries. Treat "no threats found" as "nothing found", and stick to Modrinth, CurseForge and the developer\'s own page.'],
+    ['Can a clean result be wrong?', 'Yes. Unjar never runs the mod for real (its sandbox only pretends), so it can miss code that is downloaded later or hidden in native libraries. Treat "no threats found" as "nothing found", and stick to Modrinth, CurseForge and the developer\'s own page.'],
     ['Why does a mod I trust have findings?', 'Many good mods use networking, reflection or files. Unjar lists that so you can see it. The verdict mostly depends on combinations that stealers use, such as reading your login token and sending it to a webhook.'],
     ['Does it work on obfuscated mods?', 'Usually. Unjar decrypts strings, restores scrambled control flow, resolves hidden calls and gives destroyed names readable replacements. Some protectors still defeat parts of it, and code turned into native libraries cannot be read.'],
     ['What is the sample?', 'A fake mod made for Unjar. It hides a Discord webhook behind encryption and looks up the login token. It has no entry point and its code is switched off, so it does nothing if you run it.']
@@ -184,24 +182,17 @@
     const last = settings.history ? recent.get() : [];
     clear(main).append(h('div.hero',
       h('h1.px', 'What\'s in the jar?'),
-      h('div.panel', h('p.lede', 'Check a Minecraft mod before you install it. Unjar never runs it. It opens the file, shows you the source code and finds stealers and webhooks.'),
+      h('div.panel', h('p.lede', 'Check a Minecraft mod before you install it. Unjar never runs it for real. It opens the file, shows you the source code and finds stealers and webhooks.'),
       drop,
       h('div.slot-note', h('span', 'Your file stays on this computer.'), h('button.link', { on: { click: trySample } }, 'No mod at hand? Try a harmless sample')))),
       h('div.home',
       last.length ? h('section', h('div.sec-h', h('h2', 'Recent scans'), h('span.sp'), h('a.link', { href: '#/history' }, 'All scans')), h('div.box', last.map(x => histRow(x)))) : null,
-      h('section', h('h2', 'Already on the shelf'), h('p.dim', 'Malware families Unjar knows by name. Pick one to see what it does.'), h('div.shelf', UFamilies.FAMILIES.map(f => h('a', { href: '#/families/' + f.id }, UJar.forFamily(f.id, { size: 5 }), h('span', { title: f.name }, f.name.split(' ')[0]))))),
-      h('section', h('h2', 'What you get'), h('div.about', [
-        ['crystal', 'Finds malware', URules.RULES.length + ' checks for what stealers do, so new malware gets caught too, not only the known families.'],
-        ['planks', 'Shows the source', 'Decompiles every class to Java and undoes common obfuscation. You can download the result.'],
-        ['lantern', 'Uncovers webhooks', 'Finds Discord, Telegram, Slack and Guilded links, even encrypted ones, and can delete Discord webhooks.'],
-        ['glowcap', 'Knows your version', 'Fabric, Quilt, Forge, NeoForge and Paper, for every release from 1.21 to 26.3.']
-      ].map(([b, t, d]) => h('div', h('img', { src: 'assets/blocks/' + b + '.webp', alt: '', width: 64, height: 64, loading: 'lazy' }), h('div', h('h3', t), h('p', d)))))),
-      h('section', h('h2', 'Questions'), h('div.faq', FAQ.map(([q, a]) => h('details', h('summary', q, icon('chev')), h('div.a', a)))))),
+      h('div.facts', [['Opens the code', 'Every class turned back into Java, obfuscation undone.'], ['Runs it safely', 'Starts the mod on a pretend computer and watches what it tries.'], ['Stays on your PC', 'Nothing is uploaded. It all runs in this tab.']].map(([t, d]) => h('div', h('b', t), h('span', d))))),
       footer());
   }
 
   // ------------------------------------------------------------------ report
-  const TABS = [['overview', 'Overview'], ['findings', 'Findings'], ['code', 'Code'], ['strings', 'Strings'], ['network', 'Network'], ['metadata', 'Details']];
+  const TABS = [['overview', 'Overview'], ['findings', 'Findings'], ['sandbox', 'Sandbox'], ['code', 'Code'], ['strings', 'Strings'], ['network', 'Network'], ['metadata', 'Details']];
   const DETAILS = [['metadata', 'Mod info'], ['archive', 'Files'], ['versions', 'Versions'], ['capabilities', 'Capabilities'], ['mixins', 'Mixins'], ['technical', 'Technical'], ['diff', 'Compare']];
   const ALIAS = { families: 'findings', webhooks: 'network', details: 'metadata' }; // older links
   const topOf = t => DETAILS.some(d => d[0] === t) ? 'metadata' : t;
@@ -249,7 +240,7 @@
       const skip = k => k === 'mixins' && !r.mixins.length && !r.mixinConfigs.length;
       tb.appendChild(h('div.side', h('nav.subnav', { 'aria-label': 'Details' }, DETAILS.filter(([k]) => !skip(k) || state.tab === k).map(([k, l]) => h('a' + (k === state.tab ? '.on' : ''), { href: '#/report/' + k }, l))), into));
     }
-    const R = { overview: tabOverview, findings: tabFindings, network: tabNetwork, strings: tabStrings, code: tabCode, mixins: tabMixins, capabilities: tabCaps, archive: tabArchive, versions: tabVersions, metadata: tabMeta, technical: tabTechnical, diff: tabDiff };
+    const R = { overview: tabOverview, findings: tabFindings, sandbox: tabSandbox, network: tabNetwork, strings: tabStrings, code: tabCode, mixins: tabMixins, capabilities: tabCaps, archive: tabArchive, versions: tabVersions, metadata: tabMeta, technical: tabTechnical, diff: tabDiff };
     try { R[state.tab](into, r); } catch (e) { console.error(e); into.appendChild(h('div.empty', h('b', 'This view failed to load'), e.message)); }
     $('.rep-head').classList.toggle('with-v', state.tab !== 'overview');
     document.title = r.file + ' · Unjar';
@@ -292,14 +283,38 @@
   const copyable = (v, show) => h('div.copyable', h('span.mono', { style: { minWidth: 0 } }, show || v), copyBtn(v, null, '.xs.ghost'));
 
   // ---- overview
+  /** Score as a row of ten blocks, like a meter in a game. */
+  function meter(score, verdict) {
+    const full = Math.floor(score / 10), part = score % 10;
+    return h('div.meter.m-' + verdict, { role: 'img', 'aria-label': 'Risk ' + score + ' out of 100' }, Array.from({ length: 10 }, (_, i) => h('i' + (i < full ? '.on' : i === full && part >= 5 ? '.half' : ''))));
+  }
+  function whyScore(r) {
+    const v = r.verdict, parts = (v.parts || []).filter(p => p.points > 0);
+    const conf = { high: 'High', medium: 'Medium', low: 'Low' }[v.confidence] || 'Medium';
+    const max = Math.max(1, ...parts.map(p => p.points));
+    return h('div.why',
+      h('div.why-top', meter(v.score, v.verdict), h('div', h('b', 'Confidence: ' + conf), h('span.dim', v.confidenceWhy || ''))),
+      parts.length ? h('div.why-rows', parts.slice(0, 6).map(p => h('div.why-row', h('span', p.label), h('span.bar', h('i', { style: { width: Math.max(4, Math.round(100 * p.points / max)) + '%' } })), h('span.num', (p.points > 0 ? '+' : '') + p.points), h('span.dim.small', p.findings ? p.findings + (p.findings === 1 ? ' finding' : ' findings') + (p.seen ? ', ' + p.seen + ' seen running' : '') : '')))) : h('p.dim', 'Nothing added to the score.'),
+      trustNote(r) ? h('p.dim.small', trustNote(r)) : null);
+  }
+  const RUN_WHEN = ['when the game starts (static setup)', 'when the game starts', 'before the game loads', 'when Java starts (agent)', 'in a background thread', 'on a timer', 'when the game closes', 'when opened by double-click', 'when run on its own', 'when one of its classes is first used', 'not reached from startup'];
+  function eventRow(e) {
+    return h('div.evt', h('span.sev.' + (e.sev === 'info' ? 'info' : e.sev), SEV_NAME[e.sev]), h('div', { style: { minWidth: 0 } }, h('div.evt-t', e.title, e.count > 2 ? h('span.dim', ' ×' + e.count) : null), e.detail ? h('div.ev-v', e.detail.length > 400 ? e.detail.slice(0, 400) + '…' : e.detail) : null, e.at ? h('div.ev-locs', locChip({ cls: e.at.cls, m: e.at.m })) : null));
+  }
   function tabOverview(tb, r) {
     const left = h('div.stack'), m = r.meta, v = r.verdict;
     tb.appendChild(h('div.verdict.v-' + v.verdict,
       UJar.forReport(r, { size: 6 }), h('div', h('h2.px', VERDICT_TEXT[v.verdict][0]), h('p', verdictSentence(r)), v.verdict === 'malicious' || v.verdict === 'suspicious' ? h('button.link', { on: { click: ranIt } }, 'I already ran it. What now?') : null),
-      h('div.score', { title: 'Higher is worse. 22 and up is worth a look, 45 and up is suspicious.' }, h('b.px', String(v.score)), 'risk out of 100')));
+      h('div.score', { title: 'Higher is worse. 22 and up is worth a look, 45 and up is suspicious, 80 and up is malicious.' }, h('b.px', String(v.score)), 'risk out of 100')));
     const fam = r.families.filter(f => !f.partial);
     if (fam.length) left.appendChild(sec('What it does', null, h('p', { style: { color: 'var(--fg-1)' } }, (UFamilies.FAMILIES.find(x => x.id === fam[0].id) || fam[0]).plain || fam[0].summary), h('a.link', { href: '#/report/findings', style: { display: 'inline-block', marginTop: '6px' } }, 'See the evidence')));
     if (r.iocs.webhooks.length) left.appendChild(sec(r.iocs.webhooks.length === 1 ? 'Webhook' : 'Webhooks', { side: r.iocs.webhooks.length > 2 ? h('a.link', { href: '#/report/network' }, 'All ' + r.iocs.webhooks.length) : null }, h('div.box', r.iocs.webhooks.slice(0, 2).map(hookCard))));
+    left.appendChild(sec('Why this score', null, h('div.box.pad', whyScore(r))));
+    const b = r.behaviour, risky = e => e.sev === 'critical' || e.sev === 'high' || e.sev === 'medium';
+    const seen = b && b.events ? b.events.filter(e => risky(e) && e.when !== 'not reached from startup') : [], direct = b && b.events ? b.events.filter(e => (e.sev === 'critical' || e.sev === 'high') && e.when === 'not reached from startup') : [];
+    if (b && b.events) left.appendChild(sec('Seen in the sandbox', { side: h('a.link', { href: '#/report/sandbox' }, 'Full run') },
+      h('div.box', seen.length ? seen.slice(0, 4).map(eventRow) : direct.length ? [h('div.box-note', 'Nothing ran on its own at startup' + (b.entries && b.entries.length ? '' : ' (the mod has no startup code)') + '. Running its methods directly showed:')].concat(direct.slice(0, 4).map(eventRow))
+        : h('div.empty.sm', h('b', 'Nothing risky happened'), b.entries && b.entries.length ? 'Its startup code ran without touching anything sensitive.' : 'The mod has no startup code the sandbox could run.'))));
     const top = r.findings.filter(f => f.sev !== 'info' && !f.id.startsWith('family-'));
     left.appendChild(sec(top.length > 5 ? 'Main findings' : 'Findings', { side: top.length > 5 ? h('a.link', { href: '#/report/findings' }, 'All ' + top.length) : null },
       h('div.box', top.length ? top.slice(0, 5).map(f => findingRow(f)) : h('div.empty', h('b', 'No risky behaviour found')))));
@@ -309,12 +324,39 @@
     if (best.length) left.appendChild(sec('Text it tried to hide', { side: h('a.link', { href: '#/report/strings', on: { click: () => { state.stringsPreset = 'decrypted'; } } }, 'All ' + fmtNum(dec.length)) }, h('div.box', best.map(s => stringRow(s)))));
 
     const mr = r.modrinth;
-    const right = h('section', h('div.sec-h', h('h2', 'About this file')), h('div.kv', kvs([
+    const get = h('section.get', h('div.sec-h', h('h2', 'Source code')), h('div.box.pad',
+      h('p', r.deobf && r.deobf.classes ? 'Readable Java for all ' + fmtNum(r.stats.classes) + ' classes, with ' + fmtNum(r.deobf.classes) + ' obfuscated ' + (r.deobf.classes === 1 ? 'class' : 'classes') + ' cleaned up.' : 'Readable Java for all ' + fmtNum(r.stats.classes) + (r.stats.classes === 1 ? ' class.' : ' classes.')),
+      h('p.dim.small', 'Plus resources, a Gradle project and this report, in one .zip.'),
+      h('div.get-acts', h('button.btn.pri', { on: { click: e => quickSource(e.currentTarget) } }, icon('down'), 'Download source'), h('button.btn.sm.ghost', { on: { click: () => openDownloads() } }, 'More formats'))));
+    const right = h('div.stack', get, h('section', h('div.sec-h', h('h2', 'About this file')), h('div.kv', kvs([
       ['Loader', m.loaders.length ? loaderName(m.loaders.join(', ')) : null], ['Minecraft', m.mcRangeRaw], ['Author', m.authors.slice(0, 3).join(', ')],
       ['Modrinth', !mr ? 'Not checked' : mr.found ? h('div', mr.slug ? h('a.link', { href: 'https://modrinth.com/mod/' + mr.slug, target: '_blank', rel: 'noopener' }, mr.title || 'Published there') : 'Published there', mr.downloads ? h('div.dim', fmtNum(mr.downloads) + ' downloads') : null) : mr.error ? 'Could not be reached' : 'This file is not published there'],
       ['Obfuscated', r.obf.obfuscators.length ? 'Yes, ' + r.obf.obfuscators.join(', ') : r.deobf && r.deobf.classes ? 'Yes' : r.obf.nameScore >= 45 ? 'Names only' : 'No'],
-      ['Source', h('div', h('button.link', { on: { click: () => openDownloads() } }, 'Download'))], ['SHA-256', copyable(r.hashes.sha256, r.hashes.sha256.slice(0, 16) + '…')]])));
+      ['SHA-256', copyable(r.hashes.sha256, r.hashes.sha256.slice(0, 16) + '…')]]))));
     tb.appendChild(h('div.cols', left, right));
+  }
+
+  // ---- sandbox
+  function tabSandbox(tb, r) {
+    const b = r.behaviour, st = h('div.stack'); tb.appendChild(st);
+    st.appendChild(h('p.lede-sm', 'Unjar started this mod on a pretend computer and wrote down what it tried to do. Nothing real is touched: files, the network, programs and the clipboard are stand-ins that only record the request. Where the code checks something the sandbox cannot know, it tries both answers.'));
+    if (!b || b.error || !b.events) { st.appendChild(h('div.box', h('div.empty', h('b', 'The sandbox did not run'), b && b.error ? b.error : 'Turn on "Decrypt hidden text" in Settings and scan again.'))); return; }
+    let minor = false;
+    const list = h('div.stack.tight');
+    const draw = () => {
+      clear(list);
+      const groups = new Map();
+      for (const e of b.events) { if (!minor && (e.sev === 'info' || e.sev === 'low')) continue; const k = e.when || 'when the game starts'; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(e); }
+      const keys = [...groups.keys()].sort((a, c) => { const ia = RUN_WHEN.indexOf(a), ic = RUN_WHEN.indexOf(c); return (ia < 0 ? 5 : ia) - (ic < 0 ? 5 : ic); });
+      if (!keys.length) list.appendChild(h('div.box', h('div.empty', h('b', 'Nothing risky happened'), b.events.length ? 'Show minor events to see everything it did.' : 'The run finished without touching files, the network or other programs.')));
+      for (const k of keys) list.appendChild(h('section', h('h3.when', k.charAt(0).toUpperCase() + k.slice(1), k === 'not reached from startup' ? h('span.dim', ' (run directly: nothing seen calls it on its own)') : null), h('div.box', groups.get(k).map(eventRow))));
+    };
+    st.appendChild(h('div.sec-h', h('h2', 'What it did'), h('span.sp'), h('label.chk', h('input', { type: 'checkbox', on: { change: e => { minor = e.target.checked; draw(); } } }), 'Show minor events')));
+    st.appendChild(list); draw();
+    if (b.entries && b.entries.length) st.appendChild(sec('How it starts', { count: b.entries.length }, h('div.box', h('table.tbl', h('thead', h('tr', h('th', 'Entry point'), h('th', 'Kind'), h('th', 'Result'))),
+      h('tbody', b.entries.map(e => h('tr', h('td', locChip({ cls: e.cls.replace(/\./g, '/'), m: e.method })), h('td', e.how), h('td', e.status === 'ok' ? 'Ran to the end' : e.status === 'not found' ? 'Method not found' : 'Stopped early (' + e.status + ')'))))))));
+    const s = b.stats || {};
+    st.appendChild(h('p.dim.small', 'Ran ' + fmtNum(s.methods || 0) + ' methods and ' + fmtNum(s.steps || 0) + ' instructions in ' + fmtNum(s.ms || 0) + ' ms' + (s.callbacks ? ', including ' + s.callbacks + ' registered callbacks' : '') + (s.outOfTime ? '. The time limit was reached, so some code did not run.' : '.')));
   }
 
   // ---- findings
@@ -616,6 +658,19 @@
       h('div.dl-bar', bar), note) });
   }
   app.openDownloads = openDownloads;
+  /** The one-click download: cleaned source, resources, Gradle project and report. */
+  let quickBusy = false;
+  async function quickSource(btn) {
+    if (quickBusy) return; quickBusy = true;
+    const r = state.report, label = btn.lastChild.textContent, prev = progressCb;
+    progressCb = p => { if (p.scanId === state.scanId && p.pct != null) btn.lastChild.textContent = 'Preparing ' + Math.round(p.pct) + '%'; };
+    try {
+      const o = { remap: !!(r.mapping && !r.mapping.error), rename: r.obf.nameScore >= 20 };
+      const out = await api('export', { scanId: state.scanId, kind: 'source', o, extra: [{ name: 'REPORT.md', data: markdown(r) }] });
+      download(base(r) + out.suffix, out.blob, 'application/zip'); toast('Saved ' + fmtNum(out.count) + ' files');
+    } catch (e) { toast('Download failed: ' + e.message, true); }
+    progressCb = prev; btn.lastChild.textContent = label; quickBusy = false;
+  }
   function iocList(r) {
     const L = ['# ' + r.file, 'sha256 ' + r.hashes.sha256, 'sha1 ' + r.hashes.sha1, 'md5 ' + r.hashes.md5, ''];
     r.iocs.webhooks.forEach(w => L.push(w.url)); r.iocs.urls.filter(u => !benignUrl(u.value)).forEach(u => L.push(u.value)); r.iocs.ips.forEach(i => L.push(i.value)); r.iocs.wallets.forEach(w => L.push(w.value));
@@ -628,6 +683,12 @@
     const fam = r.families.filter(f => !f.partial);
     if (fam.length) { L.push('## Malware families', ''); fam.forEach(f => L.push('- **' + f.name + '** (' + f.confidence + ' confidence): ' + f.hits.slice(0, 6).map(x => '`' + x.label + '`').join(', '))); L.push(''); }
     if (r.iocs.webhooks.length) { L.push('## Webhooks', ''); r.iocs.webhooks.forEach(w => L.push('- ' + w.type + ': `' + w.url + '`' + (w.decrypted ? ' (decrypted)' : ''))); L.push(''); }
+    if (v.parts && v.parts.length) { L.push('## Why this score', '', '**Confidence:** ' + (v.confidence || 'medium') + '. ' + (v.confidenceWhy || ''), ''); v.parts.filter(p => p.points > 0).forEach(p => L.push('- ' + p.label + ': +' + p.points + ' (' + p.findings + (p.findings === 1 ? ' finding' : ' findings') + (p.seen ? ', ' + p.seen + ' seen running' : '') + ')')); L.push(''); }
+    const bh = r.behaviour; if (bh && bh.events && bh.events.length) {
+      L.push('## Sandbox run', '', 'The mod was started on a pretend computer; nothing real was touched.', '');
+      bh.events.filter(e => e.sev !== 'info').slice(0, 40).forEach(e => L.push('- **[' + e.sev.toUpperCase() + ']** ' + e.title + ' _(' + e.when + ')_' + (e.detail ? ': `' + e.detail.replace(/\n/g, ' ').slice(0, 200).replace(/`/g, "'") + '`' : '')));
+      L.push('');
+    }
     L.push('## Findings', '');
     r.findings.filter(f => f.sev !== 'info').forEach(f => { L.push('- **[' + f.sev.toUpperCase() + ']** ' + f.title); (f.evidence || []).slice(0, 4).forEach(e => L.push('  - `' + String(e.value).slice(0, 160).replace(/`/g, "'") + '`' + (e.locs && e.locs[0] && e.locs[0].cls ? ' in ' + dots(e.locs[0].cls) + (e.locs[0].m ? '.' + e.locs[0].m : '') : ''))); });
     const urls = r.iocs.urls.filter(u => !benignUrl(u.value));
@@ -671,6 +732,7 @@
   }
   function renderDocs(anchor) {
     const sections = [
+      ['questions', 'Questions', [h('div.faq', FAQ.map(([q, a]) => h('details', h('summary', q, icon('chev')), h('div.a', a))))]],
       ['overview', 'What Unjar does', [h('p', 'Unjar is a static analyzer for Minecraft mods and plugins. It opens the jar, decompiles the classes, decrypts strings that were hidden on purpose, and checks the result against behaviour rules and known malware families. It never runs the mod.'), h('p', 'It was built for players who were sent a "free client" or a "dupe mod" and want to know what it does, and for server owners and moderators who review uploads.')]],
       ['pipeline', 'The analysis pipeline', [h('h3', 'Unpacking'), h('p', 'The zip reader is written from scratch so it can report what other tools hide: data in front of the archive, entries whose local and central names differ, duplicate names, path traversal, and zip bombs. Nested jars (Fabric jar-in-jar, Forge jarjar, or jars hidden as other file types) are scanned recursively.'),
         h('h3', 'Class parsing'), h('p', 'Every class file is parsed: constant pool, fields, methods, code, exception tables, annotations, bootstrap methods, records and signatures. Mixin annotations are read to build the mixin map.'),
@@ -679,12 +741,13 @@
         h('h3', 'Names'), h('p', 'Original names are deleted by obfuscators, not hidden. Where a name survives as data (enum constants, source file attributes) it is put back. Everything else gets a descriptive name such as decryptString or HttpHelper1, applied consistently through class hierarchies. You can turn this off in the code viewer, under Options.'),
         h('h3', 'Decompiling'), h('p', 'Bytecode is turned back into Java: basic blocks, stack simulation, loops, conditionals with && and ||, switch, try/catch, ternaries, string concatenation and lambdas. Decrypted strings replace the decryptor calls and are marked with a comment.'),
         h('h3', 'Detection'), h('p', 'Rules look at strings, method calls, field accesses, referenced classes, archive structure and metadata. Combination rules require several behaviours, often in the same class or method, before they fire, which keeps legitimate mods from looking malicious just because they make HTTP requests.'),
-        h('h3', 'Scoring'), h('p', 'Each finding adds weight by severity, with diminishing returns inside a category. 0 to 21 is clean, 22 to 44 is worth a look, and 45 or more is suspicious. Known families and stealer behaviour are malicious whatever the total.'),
+        h('h3', 'Sandbox'), h('p', 'Unjar starts the mod the way the game would: static setup, Fabric, Quilt, Forge and NeoForge entry points, plugin onEnable, main methods and Java agents, then the callbacks they register and any threads they start. It runs inside Unjar\'s own bytecode interpreter against a pretend computer with a made-up Windows profile and Minecraft login. Files, connections, programs, the clipboard and class loaders are stand-ins that only record the request, so nothing real is read, sent or started. When the code checks something the sandbox cannot know, each entry point is run twice with opposite answers. Methods that use risky APIs but are not reached from startup are then run directly and reported separately.'),
+        h('h3', 'Scoring'), h('p', 'Each finding adds points by severity, with diminishing returns inside a category. Findings the sandbox saw happen count more; findings that sit only inside well-known libraries the jar bundles (Netty, JNA, OSHI and similar) count a quarter. 0 to 21 is clean, 22 to 44 is worth a look, 45 to 79 is suspicious and 80 or more is malicious. Malicious needs proof: a known family, stealer behaviour, or something the sandbox watched happen. The overview shows which categories made up the score and how sure Unjar is of it.'),
         h('p', 'If the exact file is on Modrinth, the score is reduced. The full reduction needs a listed project with at least 100,000 downloads and a release that is three or more days old, because accounts get hijacked. A critical finding, a family match or a webhook cancels it.')]],
       ['webhooks', 'Webhooks', [h('p', 'Discord, Slack and Guilded webhooks and Telegram bot tokens are extracted from plain strings, decrypted strings, strings the decompiler assembled from concatenations, and text resources. If only the base URL is present, Unjar says so: the ID and token are then built at runtime and may appear on the decompiled line.'), h('p', '"Check if live" sends a GET request to the webhook address. "Delete webhook" sends DELETE. Both go directly from your browser to Discord, and only when you press the button.')]],
       ['privacy', 'Privacy', [h('p', 'Your file is processed in this browser tab. It is not uploaded. History, if enabled, is stored in this browser\'s IndexedDB and can be cleared from the History page.'), h('p', 'Network requests Unjar can make: the SHA-1 of the file to api.modrinth.com (if Check Modrinth is on in Settings); Yarn mappings from meta.fabricmc.net and maven.fabricmc.net (only when you pick a Yarn version in the code viewer); webhook and Telegram checks (only when you click them). Fonts and scripts are served from this site.')]],
       ['limits', 'Limitations', [h('p', 'Code that is downloaded after the mod starts is invisible until it is downloaded; Unjar flags the downloader, not the payload. Java-to-native protectors (JNIC, native-obfuscator) move logic into DLLs that cannot be decompiled here. Control flow that cannot be fully restored may decompile with goto statements. Decryptors that depend on runtime state the emulator does not model stay encrypted, and the report says so.'), h('p', 'Verdicts are heuristics. Read the findings, and when in doubt, don\'t run it.')]],
-      ['shortcuts', 'Keyboard shortcuts', [h('div.kv', h('div', h('kbd', 'Ctrl K')), h('div', 'Search pages, actions and classes'), h('div', h('kbd', 'Ctrl O')), h('div', 'Choose a file'), h('div', h('kbd', '1'), ' to ', h('kbd', '6')), h('div', 'Switch report tabs'), h('div', h('kbd', 'Esc')), h('div', 'Close a dialog'))]]
+      ['shortcuts', 'Keyboard shortcuts', [h('div.kv', h('div', h('kbd', 'Ctrl K')), h('div', 'Search pages, actions and classes'), h('div', h('kbd', 'Ctrl O')), h('div', 'Choose a file'), h('div', h('kbd', '1'), ' to ', h('kbd', '7')), h('div', 'Switch report tabs'), h('div', h('kbd', 'Esc')), h('div', 'Close a dialog'))]]
     ];
     clear(main).append(h('div.page', h('div.wrap', pageHead('How Unjar works'),
       h('div.side', h('nav.subnav', { 'aria-label': 'Sections' }, sections.map(([id, t]) => h('a', { href: '#/docs/' + id }, t))), h('div.prose', sections.map(([id, t, body]) => h('section', { id: 'doc-' + id }, h('h2', t), body)))))), footer());
@@ -707,9 +770,6 @@
     const tg = (k, label, sub) => h('label.chk', h('input', { type: 'checkbox', checked: settings[k], on: { change: e => { settings[k] = e.target.checked; saveSettings(); } } }), h('span', label, h('div.dim', sub)));
     const rules = h('textarea.in', { rows: 4, placeholder: 'high | Contacts my-bad-domain | /bad-domain\\.example/i', style: { width: '100%' } }); rules.value = settings.customRules;
     modal({ title: 'Settings', body: h('div.form',
-      h('div', h('div', 'Home page view'), h('div.views', { role: 'radiogroup', 'aria-label': 'Home page view' }, [['auto', 'Follow the clock']].concat(Object.entries(UScene.SCENES)).map(([k, l]) => h('button' + (settings.scene === k ? '.on' : ''), { type: 'button', role: 'radio', 'aria-checked': String(settings.scene === k), on: { click: e => {
-        settings.scene = k; saveSettings(); $$('.views button').forEach(b => { const on = b === e.currentTarget; b.classList.toggle('on', on); b.setAttribute('aria-checked', String(on)); }); setScene(location.hash.replace(/^#\/?/, '').split('/')[0]);
-      } } }, k === 'auto' ? h('span.clock', h('img', { src: 'assets/scenes/day-t.webp', alt: '' }), h('img', { src: 'assets/scenes/night-t.webp', alt: '' })) : h('img', { src: 'assets/scenes/' + k + '-t.webp', alt: '' }), h('span', l))))),
       tg('online', 'Check Modrinth', 'Sends the file\'s SHA-1 hash to see whether it is an official release.'),
       tg('emulate', 'Decrypt hidden text', 'Runs decryption code in a sandbox that cannot touch your computer.'),
       tg('autoRemap', 'Readable Minecraft names', 'Shows Yarn names instead of class_1234.'),

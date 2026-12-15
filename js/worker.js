@@ -1,6 +1,6 @@
 /* Unjar — Web Worker: runs analysis and serves code/bytes to the UI. Nothing leaves the browser
  * except optional lookups the user enabled (Modrinth hash check, Fabric mapping download). */
-importScripts('zip.js', 'classfile.js', 'hash.js', 'crypto.js', 'jlib.js', 'emulator.js', 'deobf.js', 'decompiler.js', 'renamer.js', 'families.js', 'rules.js', 'metadata.js', 'mappings.js', 'analyzer.js', 'exporter.js');
+importScripts('zip.js', 'classfile.js', 'hash.js', 'crypto.js', 'jlib.js', 'emulator.js', 'behave.js', 'deobf.js', 'decompiler.js', 'renamer.js', 'families.js', 'rules.js', 'metadata.js', 'mappings.js', 'analyzer.js', 'exporter.js');
 
 const scans = new Map(); // scanId -> state
 let builtinMappings = null;

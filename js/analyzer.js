@@ -129,6 +129,7 @@
     P(31, 'Reading mod metadata');
     const meta = UMeta.read(textFiles, classNames);
     report.meta = meta;
+    state.meta = meta;
     // mark declared nested jars
     for (const e of entries) if (e.type === 'zip') e.declared = meta.jars.some(j => j === e.name || e.name.endsWith(j));
     // icon
@@ -192,7 +193,7 @@
           if (/allatori/i.test(v)) obfuscators.add('Allatori'); if (/zelix|klassmaster/i.test(v)) obfuscators.add('Zelix KlassMaster');
           if (/skidfuscator/i.test(v)) obfuscators.add('Skidfuscator'); if (/branchlock/i.test(v)) obfuscators.add('Branchlock');
           if (/paramorphism/i.test(v)) obfuscators.add('Paramorphism'); if (/bozar/i.test(v)) obfuscators.add('Bozar');
-          if (/jnic/i.test(v) && !/[a-z]jnic/i.test(v)) obfuscators.add('JNIC (Java-to-native)');
+          if (/(^|[^a-z0-9])jnic([^a-z0-9]|$)/i.test(v) && !/JNIC(ompressor|ompress|Fast|Safe)|[A-Z0-9]JNIC/.test(v)) obfuscators.add('JNIC (Java-to-native)');
           if (/obfuscat(ed|ion|or) (by|with|using)/i.test(v)) obfuscators.add('Watermark: "' + v.slice(0, 80) + '"');
         }
       }
@@ -349,8 +350,22 @@
       for (const line of text.split(/\r?\n/).slice(0, 2000)) { const l = line.trim(); if (l.length >= 6 && l.length <= 300 && /(webhook|token|password|appdata|powershell|cmd\.exe|discord|leveldb|wallet|exodus|\\\\|Login Data|schtasks|Run\\)/i.test(l)) addStr(l, { file: name }); }
     }
 
-    const allStrings = Array.from(strings.values());
     state.strings = strings; state.refs = refs; state.fields = fields; state.classRefs = classRefs;
+
+    // ---- sandbox run: start the mod's code against a pretend computer and record what it does ----
+    report.behaviour = null;
+    if (opts.sandbox !== false && typeof UBehave !== 'undefined') {
+      P(82, 'Running the mod in a sandbox');
+      try {
+        report.behaviour = UBehave.run(state, meta, { budgetMs: depth ? 1200 : (opts.sandboxMs || 4000) });
+        // what it built at runtime (URLs, commands, paths) is evidence for every other check
+        for (const e of report.behaviour.events) if (e.sev !== 'info' && e.detail) {
+          const vals = e.url ? [e.url] : e.detail.split('\n');
+          for (const v of vals) if (v && v.length >= 6 && !strings.has(v)) addStr(v, e.at ? { cls: e.at.cls, m: e.at.m } : null, { decrypted: true, how: 'sandbox' });
+        }
+      } catch (err) { report.behaviour = { error: String(err && err.message || err), events: [], entries: [], stats: {} }; }
+    }
+    const allStrings = Array.from(strings.values());
 
     // ---- obfuscation summary ----
     const nameScore = nameTotal ? nameObf / nameTotal : 0;
@@ -369,6 +384,7 @@
     else if (nsSrg > 0) namespace = 'srg';
     const javaOf = mj => mj >= 53 ? mj - 44 : mj >= 49 ? mj - 44 : 1;
     const info = { maxJava: javaOf(maxMajor), majors, namespace };
+    state.info = info;
     report.versions = { rows: UMeta.compat(meta, info), maxMajor, maxJava: info.maxJava, majors, namespace, counts: { intermediary: nsIntermediary, mojang: nsMojang, yarn: nsYarn, srg: nsSrg } };
 
     // ---- mixins ----
@@ -419,6 +435,8 @@
     const ctx = { unsigned, strings: allStrings, refs, fields, classRefs, entries, manifest: meta.manifest || {}, meta, obf, decrypted, encodedPayloads, badClasses, zipAnomalies: anomalies.filter(a => !/time budget|Only the first/.test(a)), classNames, mixinSensitive, entrypointNetwork: Array.from(new Set(entrypointNetwork)), impersonation };
     // refs for constructor calls: record "X.<init>" from invokespecial — already in refs via 0xb7
     const findings = URules.evaluate(ctx);
+    // what the sandbox watched happen joins the findings (marked run: true)
+    if (report.behaviour) { const bf = URules.behaviourFindings(report.behaviour); findings.unshift(...bf); }
     // nested results bubble up
     for (const n of nested) {
       if (!n.report) continue;
@@ -434,7 +452,8 @@
     if (families.some(f => !f.partial)) {
       for (const f of families.filter(f => !f.partial)) findings.unshift({ id: 'family-' + f.id, sev: 'critical', cat: 'family', catName: URules.CATS.family, title: 'Matches known malware: ' + f.name + (f.via ? ' (in ' + f.via + ')' : ''), desc: f.summary, fp: 'Signature match (' + f.confidence + ' confidence).', evidence: f.hits.slice(0, 12).map(h => ({ value: h.label, locs: h.evidence && h.evidence.locs, decrypted: h.evidence && h.evidence.decrypted })) });
     }
-    const verdict = URules.score(findings, families, URules.trustOf(report.modrinth, findings, families, iocs.webhooks.length));
+    const verdict = URules.score(findings, families, URules.trustOf(report.modrinth, findings, families, iocs.webhooks.length), { classNames, behaviour: report.behaviour, obf });
+    { const order = { critical: 0, high: 1, medium: 2, low: 3, info: 4 }; findings.sort((a, b) => order[a.sev] - order[b.sev] || (b.run ? 1 : 0) - (a.run ? 1 : 0)); }
 
     // ---- capabilities matrix ----
     const capDefs = [
